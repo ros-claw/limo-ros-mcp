@@ -116,6 +116,21 @@ def test_explicit_stop_primes_a_new_action_only_after_zero(controller) -> None:
     assert send()[0] == "motion"
 
 
+SUPERVISOR_FIXTURE = """
+import os, struct, subprocess, sys, time
+read_fd, write_fd = os.pipe()
+os.set_blocking(read_fd, False)
+os.write(write_fd, struct.pack('!d', time.monotonic()))
+worker = subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]],
+    pass_fds=(read_fd,), env=dict(os.environ, ROSCLAW_LIMO_WORKER_PARENT_PID=str(os.getpid()),
+    ROSCLAW_LIMO_GOAL_RECORD=sys.argv[3], ROSCLAW_LIMO_SUPERVISION_FD=str(read_fd)))
+os.close(read_fd)
+while worker.poll() is None:
+    os.write(write_fd, struct.pack('!d', time.monotonic()))
+    time.sleep(0.03)
+"""
+
+
 WORKER_FIXTURE = """
 import os, sys, time
 from limo_controller_lease import ControllerLease
@@ -128,20 +143,14 @@ while lease.owner_alive():
 """
 
 
-@pytest.mark.parametrize("kill_owner", [False, True], ids=["worker-kill", "daemon-kill"])
-def test_real_process_death_cuts_motion_while_planner_continues(controller, kill_owner: bool) -> None:
+@pytest.mark.parametrize("fault", ["worker-kill", "daemon-kill", "daemon-stall"])
+def test_ownership_failure_cuts_motion_while_planner_continues(controller, fault: str) -> None:
     path, send = controller
-    daemon = (
-        "import os, subprocess, sys; "
-        "p=subprocess.Popen([sys.executable,'-c',sys.argv[1],sys.argv[2]], "
-        "env=dict(os.environ, ROSCLAW_LIMO_WORKER_PARENT_PID=str(os.getpid()), "
-        "ROSCLAW_LIMO_GOAL_RECORD=sys.argv[3])); sys.exit(p.wait())"
-    )
     worker_script = WORKER_FIXTURE
     record = path.with_suffix(".journal")
     record.write_text('{"action_id":"t","ros_goal_id":"owned-goal"}')
     with subprocess.Popen(
-        [sys.executable, "-c", daemon, worker_script, str(path), str(record)],
+        [sys.executable, "-c", SUPERVISOR_FIXTURE, worker_script, str(path), str(record)],
         stdout=subprocess.PIPE,
         text=True,
         env=dict(os.environ, PYTHONPATH=str(WORKER)),
@@ -151,7 +160,8 @@ def test_real_process_death_cuts_motion_while_planner_continues(controller, kill
             worker_pid = int(owner.stdout.readline())
             assert send()[0] == "zero"
             assert send()[0] == "motion"
-            os.kill(owner.pid if kill_owner else worker_pid, signal.SIGKILL)
+            target = worker_pid if fault == "worker-kill" else owner.pid
+            os.kill(target, signal.SIGSTOP if fault == "daemon-stall" else signal.SIGKILL)
             killed = time.monotonic()
             while time.monotonic() - killed < 0.5:
                 outcome, checked = send()
@@ -160,6 +170,9 @@ def test_real_process_death_cuts_motion_while_planner_continues(controller, kill
                 time.sleep(0.005)
             assert outcome == "latched"
             assert checked - killed < 0.35
+            if fault == "daemon-stall":
+                os.kill(owner.pid, signal.SIGCONT)
+                assert send()[0] == "latched"
         finally:
             if owner.poll() is None:
                 owner.kill()
@@ -205,14 +218,24 @@ def test_worker_requires_fresh_compatible_driver_status(monkeypatch) -> None:
 
 
 def test_worker_withdraws_lease_if_exact_action_is_no_longer_active(tmp_path, monkeypatch) -> None:
+    import struct
+
     monkeypatch.syspath_prepend(str(WORKER))
     from limo_controller_lease import ControllerLease
 
     monkeypatch.setenv("ROSCLAW_LIMO_WORKER_PARENT_PID", str(os.getppid()))
     monkeypatch.setenv("ROSCLAW_LIMO_GOAL_RECORD", str(tmp_path / "goal-record"))
     path = tmp_path / "limo-navigation.lease"
-    lease = ControllerLease(str(path), "test-driver")
-    lease.advance(1, "owned-goal")  # ACTIVE
-    assert path.read_text().split()[3] == "run"
-    lease.advance(6, "owned-goal")  # PREEMPTING, which SimpleActionClient reports as ACTIVE
-    assert path.read_text().split()[3] == "stop"
+    read_fd, write_fd = os.pipe()
+    try:
+        os.set_blocking(read_fd, False)
+        monkeypatch.setenv("ROSCLAW_LIMO_SUPERVISION_FD", str(read_fd))
+        os.write(write_fd, struct.pack("!d", time.monotonic()))
+        lease = ControllerLease(str(path), "test-driver")
+        lease.advance(1, "owned-goal")  # ACTIVE
+        assert path.read_text().split()[3] == "run"
+        lease.advance(6, "owned-goal")  # PREEMPTING, which SimpleActionClient reports as ACTIVE
+        assert path.read_text().split()[3] == "stop"
+    finally:
+        os.close(write_fd)
+        os.close(read_fd)

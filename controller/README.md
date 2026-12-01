@@ -2,7 +2,8 @@
 
 The approved Python 2 navigation worker renews a short lease for the exact
 journaled move_base goal after actionlib reports it active. It renews only
-while the original rosclawd parent remains alive and the patched base reports
+while the original rosclawd parent remains alive, its safety watchdog reports
+progress for this action over an inherited pipe, and the patched base reports
 a fresh, unlatched gate in differential mode. The worker uses the existing
 `/run/rosclaw` daemon runtime directory and renews an atomically replaced
 `limo-navigation.lease` about every 100 ms. The file is readable by the driver
@@ -22,16 +23,15 @@ planner frame was already zero. Leases are also scoped to the driver boot ID.
 A newer worker refuses to start a goal when the gated route and status
 cannot be verified.
 
-The 250 ms lease age is measured from its source timestamp in Linux
-`CLOCK_MONOTONIC`. With an otherwise responsive driver, the next watchdog
+The 250 ms lease age is measured from the daemon's latest successful
+action safety check in Linux `CLOCK_MONOTONIC`. With a responsive driver, the next watchdog
 poll is nominally within 50 ms. The existing 300 ms command-stream watchdog
 and 1.5 s mode-status freshness check remain enabled. ROS 1 connections and
 action clients still require the existing trusted graph. The caller name is
 connection metadata and Twists do not carry a goal ID. Keep other goal
 sources and remapped motion publishers out of the protected graph.
-Checking the parent's PID detects process exit and reparenting. A daemon
-which remains alive while its event loop stalls requires a daemon-side
-progress heartbeat to distinguish that condition. Loss of the serial
+The private supervision pipe and its monotonic source timestamp cover a
+watchdog stall while the original daemon process remains alive. Loss of the serial
 driver, stalled serial I/O, firmware behavior and physical stopping time
 and distance are outside the software evidence here.
 
@@ -69,7 +69,7 @@ cannot establish chassis receipt or physical stopping.
 
 - `pytest -q tests/test_controller_deadman.py` exercises the actual C++ gate and
   Python lease writer against a synthetic planner. It covers daemon and worker
-  SIGKILL, stale, future, wrong-boot and untrusted lease files, lease withdrawal
+  SIGKILL, daemon SIGSTOP and recovery, stale, future, wrong-boot and untrusted lease files, lease withdrawal
   and legacy or competing routes.
 - The staged base source plus the patch built with `catkin_make -j2` under
   ROS Melodic, Python 2.7.17 and GCC 7.5. Melodic roslaunch parsed the combined
@@ -78,10 +78,11 @@ cannot establish chassis receipt or physical stopping.
   the contract.
 - `tests/fixtures/melodic_controller_pty.py` ran the compiled ROS driver
   under Docker `--network none --hostname limo-controller-pty`, a loopback
-  master and a fresh PTY. It observed a zero serial frame at 267.3 ms after
-  daemon SIGKILL and 236.1 ms after worker SIGKILL, with the planner still
-  publishing, no legacy subscriber and no subsequent nonzero frame during
-  the observation window. The fixture requires the built Catkin workspace
+  master and a fresh PTY. It observed zero serial frames at 235.1 ms after
+  daemon SIGKILL, 235.3 ms after worker SIGKILL and 235.7 ms after daemon SIGSTOP.
+  The planner continued publishing and there were zero legacy subscribers.
+  No subsequent nonzero frame appeared during the observation window,
+  including after the paused daemon resumed. The fixture requires the built Catkin workspace
   mounted at `/ws`, the adapter's worker directory in `PYTHONPATH`, ROS
   master and ROS IP set to loopback, and a container-local `rosclaw-hw`
   account with UID 999 and GID 1000.

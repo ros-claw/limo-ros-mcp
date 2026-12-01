@@ -37,15 +37,24 @@ while lease.owner_alive():
     time.sleep(0.05)
 """
 DAEMON_FIXTURE = """
-import os, subprocess, sys
+import fcntl, os, struct, subprocess, sys, time
+from limo_controller_lease import monotonic_now
 os.setgid(1000)
 os.setuid(999)
+read_fd, write_fd = os.pipe()
+flags = fcntl.fcntl(read_fd, fcntl.F_GETFL)
+fcntl.fcntl(read_fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+os.write(write_fd, struct.pack('!d', monotonic_now()))
 environment = dict(os.environ, ROSCLAW_LIMO_WORKER_PARENT_PID=str(os.getpid()),
-    ROSCLAW_LIMO_GOAL_RECORD='/run/rosclaw/test-goal-record')
+    ROSCLAW_LIMO_GOAL_RECORD='/run/rosclaw/test-goal-record',
+    ROSCLAW_LIMO_SUPERVISION_FD=str(read_fd))
 worker = subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2], sys.argv[3]], env=environment)
+os.close(read_fd)
 sys.stdout.write('%d\\n' % worker.pid)
 sys.stdout.flush()
-sys.exit(worker.wait())
+while worker.poll() is None:
+    os.write(write_fd, struct.pack('!d', monotonic_now()))
+    time.sleep(0.05)
 """
 
 
@@ -98,7 +107,7 @@ def teardown(process, logfile):
     logfile.close()
 
 
-def run_case(planner, legacy, gate, previous_boot, kill_daemon):
+def run_case(planner, legacy, gate, previous_boot, fault):
     descriptor, slave = pty.openpty()
     tty.setraw(slave)
     path = os.ttyname(slave)
@@ -143,16 +152,19 @@ def run_case(planner, legacy, gate, previous_boot, kill_daemon):
         worker_pid = int(daemon[0].stdout.readline())
         until(lambda: any(any(frame) for frame in publish_and_read()), 3, "no synthetic motion")
 
-        os.kill(daemon[0].pid if kill_daemon else worker_pid, signal.SIGKILL)
+        target = worker_pid if fault == "worker_sigkill" else daemon[0].pid
+        os.kill(target, signal.SIGSTOP if fault == "daemon_sigstop" else signal.SIGKILL)
         killed = monotonic_now()
         until(lambda: (0, 0, 0, 0) in publish_and_read(), 0.4, "watchdog did not write zero")
         stopped_after = monotonic_now() - killed
+        if fault == "daemon_sigstop":
+            os.kill(target, signal.SIGCONT)
         for _ in range(30):
             assert all(not any(frame) for frame in publish_and_read()), "motion resumed"
             time.sleep(0.01)
         assert gate.available_epoch() is None  # latched
         print(json.dumps({
-            "signal": "daemon_sigkill" if kill_daemon else "worker_sigkill",
+            "signal": fault,
             "ms_to_zero_serial_frame": round(stopped_after * 1000, 1),
             "planner_continued": True,
             "legacy_subscribers": legacy.get_num_connections(),
@@ -193,8 +205,9 @@ def main():
         legacy = rospy.Publisher("/cmd_vel", Twist, queue_size=1)
         gate = GateStatus()
         status = rospy.Subscriber(GATE_STATUS, String, gate.observe, queue_size=1)
-        boot = run_case(planner, legacy, gate, None, kill_daemon=True)
-        run_case(planner, legacy, gate, boot, kill_daemon=False)
+        boot = None
+        for fault in ("daemon_sigkill", "worker_sigkill", "daemon_sigstop"):
+            boot = run_case(planner, legacy, gate, boot, fault)
         status.unregister()
     finally:
         teardown(*core)
