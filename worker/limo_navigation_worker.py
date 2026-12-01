@@ -388,7 +388,7 @@ def _dispatch_goal(server, goal, action_id=None):
         manager.register_send_goal_fn(publish_goal)
 
 
-def _wait_for_navigation_result(rospy, server, timeout_sec, watchdog):
+def _wait_for_navigation_result(rospy, server, timeout_sec, watchdog, controller=None, gate=None):
     """Poll the action client so process signals and motion faults remain observable."""
 
     deadline = _wall_now() + timeout_sec
@@ -402,6 +402,12 @@ def _wait_for_navigation_result(rospy, server, timeout_sec, watchdog):
             return "finished"
         if state == GOAL_LOST:
             return "lost"
+        if controller is not None:
+            if gate.available_epoch() != controller.boot_id:
+                return "controller_unavailable"
+            # SimpleActionClient.get_state() also calls PREEMPTING "ACTIVE".
+            if not controller.advance(server.gh.get_goal_status(), _ros_goal_id(server)):
+                return "interrupted"
         time.sleep(RESULT_POLL_SEC)
     if _CANCEL_REQUESTED or not _owner_is_alive() or rospy.is_shutdown():
         return "interrupted"
@@ -576,18 +582,29 @@ def _wait_for_post_dispatch_amcl(
 
 def _run_ros(request):
     import actionlib
+    import rosgraph
     import rospy
     import tf
     from geometry_msgs.msg import PoseWithCovarianceStamped, Twist
     from limo_base.msg import LimoStatus
+    from limo_controller_lease import (
+        GATE_STATUS,
+        LEASE_PATH,
+        NAVIGATION_COMMAND,
+        ControllerLease,
+        GateStatus,
+        correct_graph,
+    )
     from move_base_msgs.msg import MoveBaseAction, MoveBaseGoal
     from nav_msgs.msg import Odometry
     from sensor_msgs.msg import LaserScan
+    from std_msgs.msg import String
 
     rospy.init_node("rosclaw_limo_navigation_worker", anonymous=True, disable_signals=True)
     server = actionlib.SimpleActionClient("/move_base", MoveBaseAction)
     amcl_subscriber = None
     command_subscriber = None
+    gate_subscriber = None
     odom_subscriber = None
     goal_dispatched = False
     goal_terminal = False
@@ -599,6 +616,10 @@ def _run_ros(request):
         if not server.wait_for_server(rospy.Duration(request["server_timeout_sec"])):
             raise RequestError("/move_base action server unavailable")
 
+        gate = GateStatus()
+        gate_subscriber = rospy.Subscriber(
+            GATE_STATUS, String, gate.observe, queue_size=1, tcp_nodelay=True
+        )
         amcl_state = {"message": None, "received_wall_time": None}
 
         def capture_amcl(message):
@@ -652,12 +673,17 @@ def _run_ros(request):
         goal.target_pose.pose.orientation.w = math.cos(pose["yaw"] / 2.0)
         watchdog = MotionWatchdog(odom_pose_before)
         command_subscriber = rospy.Subscriber(
-            "/cmd_vel", Twist, watchdog.observe_command, queue_size=1
+            NAVIGATION_COMMAND, Twist, watchdog.observe_command, queue_size=1
         )
         odom_subscriber = rospy.Subscriber(
             "/odom", Odometry, watchdog.observe_odometry, queue_size=1
         )
         amcl_observed_before_dispatch = amcl_state.get("message") is not None
+        graph = rosgraph.Master(rospy.get_name()).getSystemState()
+        boot_id = gate.available_epoch()
+        if boot_id is None or not correct_graph(graph, observer=rospy.get_name()):
+            raise RequestError("LIMO controller navigation gate or command routing is unavailable")
+        controller = ControllerLease(LEASE_PATH, boot_id)
         dispatched_ros_sec = _finite("current ROS time", rospy.Time.now().to_sec())
         if dispatched_ros_sec <= preflight_ros_started:
             raise RequestError("ROS clock did not advance during navigation preflight")
@@ -668,9 +694,12 @@ def _run_ros(request):
         _dispatch_goal(server, goal, action_id=request["action_id"])
         goal_dispatched = True
         goal_id = _ros_goal_id(server)
-        outcome = _wait_for_navigation_result(
-            rospy, server, request["navigation_timeout_sec"], watchdog
-        )
+        try:
+            outcome = _wait_for_navigation_result(
+                rospy, server, request["navigation_timeout_sec"], watchdog, controller, gate
+            )
+        finally:
+            controller.stop()
         if outcome != "finished":
             stop_evidence = _cancel_goal_and_confirm_stop(
                 rospy, server, Odometry, request["verification_timeout_sec"]
@@ -684,6 +713,8 @@ def _run_ros(request):
                 raise RequestError("navigation worker interrupted")
             if outcome == "lost":
                 raise RequestError("move_base result lost")
+            if outcome == "controller_unavailable":
+                raise RequestError("LIMO controller navigation gate became unavailable")
             raise RequestError("move_base timed out")
         goal_terminal = True
         terminal_state = int(server.get_state())
@@ -810,7 +841,7 @@ def _run_ros(request):
                 stop_evidence = {"cancel_error": str(stop_exc), "physical_stop_observed": False}
         raise NavigationError(str(exc), stop_evidence)
     finally:
-        for subscriber in (odom_subscriber, command_subscriber, amcl_subscriber):
+        for subscriber in (odom_subscriber, command_subscriber, amcl_subscriber, gate_subscriber):
             if subscriber is not None:
                 subscriber.unregister()
 

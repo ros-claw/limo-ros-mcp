@@ -1,0 +1,30 @@
+<launch>
+  <arg name="static_sensor_tf" default="false"/>
+  <arg name="camera_tf_rate" default="10.0"/>
+  <arg name="port_name" default="ttyTHS1"/>
+
+  <include file="$(find limo_base)/launch/limo_base.launch">
+    <arg name="command_watchdog_enabled" value="true"/>
+    <arg name="navigation_lease_required" value="true"/>
+    <arg name="port_name" value="$(arg port_name)"/>
+  </include>
+  <include file="$(find limo_bringup)/launch/limo_navigation_diff.launch">
+    <arg name="navigation_lease_required" value="true"/>
+  </include>
+  <include file="$(find ydlidar_ros)/launch/X2L.launch"/>
+  <include file="$(find astra_camera)/launch/dabai_u3.launch">
+    <arg name="depth_align" value="false"/>
+    <arg name="enable_point_cloud" value="false"/>
+    <arg name="enable_ir" value="false"/>
+    <arg name="keep_streaming" value="true"/>
+    <arg name="tf_publish_rate" value="$(arg camera_tf_rate)"/>
+  </include>
+  <group unless="$(arg static_sensor_tf)">
+    <node pkg="tf" type="static_transform_publisher" name="base_link_to_camera_link" args="0.105 0 0.1 0 0 0 /base_link /camera_link 10"/>
+    <node pkg="tf" type="static_transform_publisher" name="base_link_to_laser_link" args="0.105 0 0.08 0 0 0 /base_link /laser_link 10"/>
+  </group>
+  <group if="$(arg static_sensor_tf)">
+    <node pkg="tf2_ros" type="static_transform_publisher" name="base_link_to_camera_link" args="0.105 0 0.1 0 0 0 1 base_link camera_link"/>
+    <node pkg="tf2_ros" type="static_transform_publisher" name="base_link_to_laser_link" args="0.105 0 0.08 0 0 0 1 base_link laser_link"/>
+  </group>
+</launch>
