@@ -324,12 +324,39 @@ def _final_map_transform(rospy, listener, dispatched_ros_sec):
     return listener.lookupTransform("map", "base_link", stamp), observed
 
 
-def _dispatch_goal(server, goal):
+def _require_dispatch_owner():
     if not _owner_is_alive():
         raise RequestError("navigation worker lost its daemon owner before move_base dispatch")
     if _CANCEL_REQUESTED:
         raise RequestError("navigation worker interrupted before move_base dispatch")
-    server.send_goal(goal)
+
+
+def _dispatch_goal(server, goal, action_id=None):
+    _require_dispatch_owner()
+    record_path = os.environ.get("ROSCLAW_LIMO_GOAL_RECORD")
+    if not record_path:
+        server.send_goal(goal)
+        return
+    manager = server.action_client.manager
+    publish_goal = manager.send_goal_fn
+
+    def record_goal_and_publish(message):
+        record = json.dumps({"action_id": action_id, "ros_goal_id": message.goal_id.id})
+        descriptor = os.open(
+            record_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
+        )
+        with os.fdopen(descriptor, "w") as record_file:
+            record_file.write(record)
+            record_file.flush()
+            os.fsync(record_file.fileno())
+        _require_dispatch_owner()
+        publish_goal(message)
+
+    manager.register_send_goal_fn(record_goal_and_publish)
+    try:
+        server.send_goal(goal)
+    finally:
+        manager.register_send_goal_fn(publish_goal)
 
 
 def _wait_for_navigation_result(rospy, server, timeout_sec, watchdog):
@@ -428,6 +455,68 @@ def _cancel_goal_and_confirm_stop(rospy, server, odometry_type, timeout_sec):
     return evidence
 
 
+def _recover_owned_goal(record):
+    """Request cancellation of one recorded goal after its original worker exited."""
+    goal_id = record.get("ros_goal_id") if isinstance(record, dict) else None
+    action_id = record.get("action_id") if isinstance(record, dict) else None
+    if not (
+        isinstance(goal_id, STRING_TYPES)
+        and 0 < len(goal_id) <= 512
+        and all(32 <= ord(character) < 127 for character in goal_id)
+        and isinstance(action_id, STRING_TYPES)
+        and action_id
+    ):
+        raise RequestError("recovery requires one exact recorded navigation goal")
+
+    import actionlib
+    import rospy
+    from actionlib_msgs.msg import GoalID, GoalStatusArray
+    from move_base_msgs.msg import MoveBaseAction
+    from nav_msgs.msg import Odometry
+
+    rospy.init_node("rosclaw_limo_navigation_recovery", anonymous=True)
+    client = actionlib.ActionClient("/move_base", MoveBaseAction)
+    observed = {}
+
+    def observe_status(message):
+        for status in message.status_list:
+            if status.goal_id.id == goal_id:
+                observed["state"] = int(status.status)
+                break
+
+    listener = rospy.Subscriber("/move_base/status", GoalStatusArray, observe_status, queue_size=1)
+    evidence = {
+        "action_id": action_id,
+        "ros_goal_id": goal_id,
+        "cancel_requested": False,
+        "ros_goal_terminal_state": None,
+        "ros_goal_cancel_confirmed": False,
+        "stopped_odometry": None,
+        "physical_stop_observed": False,
+    }
+    deadline = _wall_now() + STOP_VERIFICATION_MAX_SEC
+    try:
+        while not rospy.is_shutdown() and _wall_now() < deadline:
+            if client.pub_cancel.get_num_connections():
+                client.pub_cancel.publish(GoalID(stamp=rospy.Time(0), id=goal_id))
+                evidence["cancel_requested"] = True
+                break
+            time.sleep(RESULT_POLL_SEC)
+        while evidence["cancel_requested"] and not rospy.is_shutdown() and _wall_now() < deadline:
+            state = observed.get("state")
+            if state in GOAL_TERMINAL_STATES:
+                evidence["ros_goal_terminal_state"] = state
+                evidence["ros_goal_cancel_confirmed"] = state in GOAL_CANCELLED_STATES
+                _, evidence["stopped_odometry"] = _post_terminal_stopped_odometry(
+                    rospy, Odometry, deadline, rospy.Time.now().to_sec()
+                )
+                break
+            time.sleep(RESULT_POLL_SEC)
+        return evidence
+    finally:
+        listener.unregister()
+
+
 def _amcl_is_post_dispatch(message, received_wall_time, dispatched_wall_time, dispatched_ros_sec):
     if message is None or received_wall_time is None or received_wall_time < dispatched_wall_time:
         return False
@@ -473,6 +562,9 @@ def _run_ros(request):
     odom_subscriber = None
     goal_dispatched = False
     goal_terminal = False
+    goal_id = None
+    terminal_state = None
+    stopped_odometry = None
     stop_evidence = None
     try:
         if not server.wait_for_server(rospy.Duration(request["server_timeout_sec"])):
@@ -548,8 +640,9 @@ def _run_ros(request):
             "scan": _preflight_observation("scan", scan, dispatched_ros_sec, SCAN_MAX_AGE_SEC),
         }
         dispatched_wall = time.time()
-        _dispatch_goal(server, goal)
+        _dispatch_goal(server, goal, action_id=request["action_id"])
         goal_dispatched = True
+        goal_id = _ros_goal_id(server)
         outcome = _wait_for_navigation_result(
             rospy, server, request["navigation_timeout_sec"], watchdog
         )
@@ -618,7 +711,7 @@ def _run_ros(request):
             "action_id": request["action_id"],
             "operation": request["operation"],
             "action_server": "/move_base",
-            "ros_goal_id": _ros_goal_id(server),
+            "ros_goal_id": goal_id,
             "terminal_state": terminal_state,
             "terminal_text": terminal_text,
             "preflight_started_wall_time": preflight_started,
@@ -674,6 +767,15 @@ def _run_ros(request):
     except Exception as exc:
         if not goal_dispatched:
             raise
+        if goal_terminal:
+            stop_evidence = {
+                "ros_goal_id": goal_id,
+                "cancel_requested": False,
+                "ros_goal_terminal_state": terminal_state,
+                "ros_goal_cancel_confirmed": False,
+                "stopped_odometry": stopped_odometry,
+                "physical_stop_observed": False,
+            }
         if stop_evidence is None and not goal_terminal:
             try:
                 stop_evidence = _cancel_goal_and_confirm_stop(
@@ -692,6 +794,12 @@ def main():
     raw_bytes = sys.stdin.read(MAX_REQUEST_BYTES + 1)
     if len(raw_bytes) > MAX_REQUEST_BYTES:
         raise RequestError("request exceeds byte limit")
+    if sys.argv[1:] == ["--recover-goal"]:
+        return {
+            "protocol": PROTOCOL,
+            "ok": True,
+            "recovered_stop": _recover_owned_goal(json.loads(raw_bytes)),
+        }
     request = validate_request(json.loads(raw_bytes))
     if os.environ.get("ROSCLAW_LIMO_VALIDATE_ONLY") == "1":
         return {"protocol": PROTOCOL, "ok": True, "validated_request": request}

@@ -715,6 +715,33 @@ def test_navigation_does_not_send_goal_after_preflight_interruption(monkeypatch)
     assert calls == []
 
 
+def test_navigation_records_exact_goal_before_actionlib_publishes(tmp_path, monkeypatch) -> None:
+    record = tmp_path / "goal.json"
+    monkeypatch.setenv("ROSCLAW_LIMO_GOAL_RECORD", str(record))
+    monkeypatch.setattr(NAVIGATION, "_CANCEL_REQUESTED", False)
+    goal_id = "goal-owned-by-this-worker"
+
+    def publish(message):
+        assert json.loads(record.read_text()) == {
+            "action_id": "original-action",
+            "ros_goal_id": message.goal_id.id,
+        }
+
+    manager = SimpleNamespace(send_goal_fn=publish)
+    manager.register_send_goal_fn = lambda callback: setattr(manager, "send_goal_fn", callback)
+    server = SimpleNamespace(
+        action_client=SimpleNamespace(manager=manager),
+        send_goal=lambda _: manager.send_goal_fn(
+            SimpleNamespace(goal_id=SimpleNamespace(id=goal_id))
+        ),
+    )
+
+    NAVIGATION._dispatch_goal(server, object(), action_id="original-action")
+
+    assert manager.send_goal_fn is publish
+    assert record.stat().st_mode & 0o777 == 0o600
+
+
 def test_navigation_preflight_rejects_stale_sensor_stamp() -> None:
     message = SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace(to_sec=lambda: 8.0)))
     with pytest.raises(NAVIGATION.RequestError, match="odometry.*stale"):
