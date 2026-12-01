@@ -731,6 +731,38 @@ def test_navigation_preflight_records_ros_source_age() -> None:
     }
 
 
+@pytest.mark.parametrize("tf_time", [13.0, 19.0, 21.0])
+def test_navigation_final_transform_requires_fresh_post_dispatch_timestamp(tf_time: float) -> None:
+    calls = []
+    stamp = SimpleNamespace(to_sec=lambda: tf_time)
+    listener = SimpleNamespace(
+        getLatestCommonTime=lambda *_: stamp,
+        lookupTransform=lambda *args: calls.append(args),
+    )
+    rospy = SimpleNamespace(Time=SimpleNamespace(now=lambda: SimpleNamespace(to_sec=lambda: 20.0)))
+
+    with pytest.raises(NAVIGATION.RequestError, match="final map transform"):
+        NAVIGATION._final_map_transform(rospy, listener, 19.5)
+    assert calls == []
+
+
+def test_navigation_final_transform_reads_exact_time_recorded_in_evidence() -> None:
+    calls = []
+    stamp = SimpleNamespace(to_sec=lambda: 19.75)
+    listener = SimpleNamespace(
+        getLatestCommonTime=lambda *_: stamp,
+        lookupTransform=lambda *args: calls.append(args) or "pose",
+    )
+    rospy = SimpleNamespace(Time=SimpleNamespace(now=lambda: SimpleNamespace(to_sec=lambda: 20.0)))
+
+    pose, evidence = NAVIGATION._final_map_transform(rospy, listener, 19.5)
+
+    assert pose == "pose"
+    assert calls == [("map", "base_link", stamp)]
+    assert evidence["source_time_sec"] == 19.75
+    assert evidence["age_sec"] == 0.25
+
+
 def test_navigation_result_is_wall_bounded_when_ros_clock_is_frozen(monkeypatch) -> None:
     clock = iter([0.0, 0.0, 0.1, 0.2])
     monkeypatch.setattr(NAVIGATION, "_wall_now", lambda: next(clock), raising=False)

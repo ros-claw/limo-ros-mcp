@@ -23,6 +23,7 @@ MOTION_RESPONSE_GRACE_SEC = 3.0
 # Match the odometry and lidar freshness bounds in limo_readiness_policy.yaml.
 ODOMETRY_MAX_AGE_SEC = 3.0
 SCAN_MAX_AGE_SEC = 4.0
+FINAL_TRANSFORM_MAX_AGE_SEC = 3.0
 RESULT_POLL_SEC = 0.1
 STOP_VERIFICATION_MAX_SEC = 2.5
 GOAL_TERMINAL_STATES = frozenset((2, 3, 4, 5, 8))
@@ -287,22 +288,17 @@ def _require_compatible_goal_tolerance(requested, active):
         )
 
 
-def _wait_for_stopped_odometry(rospy, odometry_type, timeout_sec):
-    deadline = time.time() + timeout_sec
-    last = None
-    while not rospy.is_shutdown() and time.time() < deadline:
-        remaining = max(0.05, deadline - time.time())
-        last = rospy.wait_for_message("/odom", odometry_type, timeout=remaining)
-        linear = math.hypot(last.twist.twist.linear.x, last.twist.twist.linear.y)
-        angular = abs(last.twist.twist.angular.z)
-        if linear <= 0.03 and angular <= 0.08:
-            return last, linear, angular
-    raise RequestError("base did not report a stopped odometry state")
-
-
 def _preflight_observation(name, message, checked_ros_sec, max_age_sec):
     try:
-        source_ros_sec = _finite(name + " stamp", message.header.stamp.to_sec())
+        stamp = message.header.stamp
+    except AttributeError:
+        raise RequestError("%s has no usable ROS source timestamp" % name)
+    return _timestamp_observation(name, stamp, checked_ros_sec, max_age_sec)
+
+
+def _timestamp_observation(name, stamp, checked_ros_sec, max_age_sec):
+    try:
+        source_ros_sec = _finite(name + " stamp", stamp.to_sec())
     except (AttributeError, TypeError, ValueError):
         raise RequestError("%s has no usable ROS source timestamp" % name)
     age_sec = checked_ros_sec - source_ros_sec
@@ -316,6 +312,16 @@ def _preflight_observation(name, message, checked_ros_sec, max_age_sec):
         "checked_time_sec": checked_ros_sec,
         "age_sec": age_sec,
     }
+
+
+def _final_map_transform(rospy, listener, dispatched_ros_sec):
+    stamp = listener.getLatestCommonTime("map", "base_link")
+    observed = _timestamp_observation(
+        "final map transform", stamp, rospy.Time.now().to_sec(), FINAL_TRANSFORM_MAX_AGE_SEC
+    )
+    if observed["source_time_sec"] <= dispatched_ros_sec:
+        raise RequestError("final map transform predates navigation dispatch")
+    return listener.lookupTransform("map", "base_link", stamp), observed
 
 
 def _dispatch_goal(server, goal):
@@ -357,11 +363,11 @@ def _post_terminal_stopped_odometry(rospy, odometry_type, deadline, terminal_ros
     while not rospy.is_shutdown():
         remaining = deadline - _wall_now()
         if remaining <= 0:
-            return None
+            return None, None
         try:
             message = rospy.wait_for_message("/odom", odometry_type, timeout=remaining)
         except rospy.ROSException:
-            return None
+            return None, None
         try:
             observation = _preflight_observation(
                 "odometry", message, rospy.Time.now().to_sec(), ODOMETRY_MAX_AGE_SEC
@@ -378,9 +384,9 @@ def _post_terminal_stopped_odometry(rospy, odometry_type, deadline, terminal_ros
         if stopped and previous_stopped:
             observation["linear_speed_mps"] = linear
             observation["angular_speed_radps"] = angular
-            return observation
+            return message, observation
         previous_stopped = stopped
-    return None
+    return None, None
 
 
 def _cancel_goal_and_confirm_stop(rospy, server, odometry_type, timeout_sec):
@@ -412,7 +418,7 @@ def _cancel_goal_and_confirm_stop(rospy, server, odometry_type, timeout_sec):
             evidence["ros_goal_cancel_confirmed"] = (
                 bool(evidence["ros_goal_id"]) and state in GOAL_CANCELLED_STATES
             )
-            evidence["stopped_odometry"] = _post_terminal_stopped_odometry(
+            _, evidence["stopped_odometry"] = _post_terminal_stopped_odometry(
                 rospy, odometry_type, deadline, rospy.Time.now().to_sec()
             )
             break
@@ -567,9 +573,14 @@ def _run_ros(request):
         if terminal_state != 3:
             raise RequestError("move_base finished without SUCCEEDED: %s" % terminal_text)
 
-        odom_after, stopped_linear, stopped_angular = _wait_for_stopped_odometry(
-            rospy, Odometry, request["verification_timeout_sec"]
+        odom_after, stopped_odometry = _post_terminal_stopped_odometry(
+            rospy,
+            Odometry,
+            _wall_now() + request["verification_timeout_sec"],
+            rospy.Time.now().to_sec(),
         )
+        if stopped_odometry is None:
+            raise RequestError("base did not report fresh stopped odometry after goal completion")
         amcl_after = _wait_for_post_dispatch_amcl(
             rospy,
             amcl_state,
@@ -577,7 +588,9 @@ def _run_ros(request):
             dispatched_ros_sec,
             min(0.5, request["verification_timeout_sec"]),
         )
-        map_to_base_after = listener.lookupTransform("map", "base_link", rospy.Time(0))
+        map_to_base_after, final_transform_evidence = _final_map_transform(
+            rospy, listener, dispatched_ros_sec
+        )
         observed, observed_source, auxiliary_amcl = _final_pose_evidence(
             map_to_base_after, amcl_after
         )
@@ -610,6 +623,7 @@ def _run_ros(request):
             "terminal_text": terminal_text,
             "preflight_started_wall_time": preflight_started,
             "dispatched_wall_time": dispatched_wall,
+            "dispatched_ros_time_sec": dispatched_ros_sec,
             "completed_wall_time": time.time(),
             "preflight": {
                 "source_observations": source_observations,
@@ -639,10 +653,8 @@ def _run_ros(request):
             "post_dispatch_amcl_pose": auxiliary_amcl,
             "position_error_m": position_error,
             "yaw_error_rad": yaw_error,
-            "stopped_odometry": {
-                "linear_speed_mps": stopped_linear,
-                "angular_speed_radps": stopped_angular,
-            },
+            "stopped_odometry": stopped_odometry,
+            "final_transform_observation": final_transform_evidence,
             "map_to_base_after": {
                 "translation": list(map_to_base_after[0]),
                 "rotation": list(map_to_base_after[1]),
