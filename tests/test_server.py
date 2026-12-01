@@ -223,7 +223,8 @@ async def test_server_exposes_no_raw_ros_publish_tool() -> None:
     assert schemas["limo_get_readiness"]["properties"]["timeout_sec"]["default"] == 10.0
     navigation_properties = schemas["limo_request_navigation"]["properties"]
     assert navigation_properties["wait_timeout_sec"]["default"] == 2.0
-    assert "readiness_snapshot_hash" in schemas["limo_request_navigation"]["required"]
+    assert "readiness_snapshot_hash" in navigation_properties
+    assert "readiness_snapshot_hash" not in schemas["limo_request_navigation"]["required"]
     assert "body_snapshot_hash" in schemas["limo_request_navigation"]["required"]
     assert {
         "localization_ready",
@@ -1219,7 +1220,7 @@ async def test_real_navigation_uses_elicitation_and_hides_permit_input() -> None
         convert_result=False,
     )
 
-    assert result["state"] == "QUEUED"
+    assert result.get("state") == "QUEUED", result
     assert result["interaction"]["decision"] == "CONFIRMED"
     assert "permit" not in str(result).lower()
     assert context.messages and "mobile base will move" in context.messages[0]
@@ -1398,3 +1399,41 @@ async def test_request_navigation_rejects_expired_and_tampered_readiness() -> No
     assert expired["error_code"] == "LIMO_SNAPSHOT_EXPIRED"
     assert tampered["error_code"] == "LIMO_SNAPSHOT_HASH_MISMATCH"
     assert gateway.calls == []
+
+
+@pytest.mark.asyncio
+async def test_real_navigation_collects_readiness_internally_before_confirmation(monkeypatch):
+    gateway = FakeGateway()
+    service = LimoMCPService(gateway=gateway, goal_validator=FakeGoalValidator())
+    body_hash = "sha256:test-body-snapshot"
+    collected = []
+
+    def collect(*, body_snapshot_hash):
+        assert body_snapshot_hash == body_hash
+        assert gateway.calls == []
+        readiness = seal_snapshot(
+            {
+                "schema_version": "limo.readiness.v1",
+                "ready": True,
+                "blockers": [],
+                "body_snapshot_hash": body_snapshot_hash,
+                "expires_wall_time": time.time() + 10.0,
+            }
+        )
+        service._remember_readiness(readiness)
+        collected.append(readiness["snapshot_hash"])
+        return {"ok": True, "readiness": readiness}
+
+    monkeypatch.setattr(service, "patrol_readiness", collect)
+    server = build_mcp_server(service)
+    result = await server._tool_manager.call_tool(
+        "limo_request_navigation",
+        {"x": 1.0, "y": 0.0, "yaw": 0.0, "body_snapshot_hash": body_hash, "execution_mode": "REAL"},
+        context=FakeElicitationContext(accepted=True),
+        convert_result=False,
+    )
+
+    assert result.get("state") == "QUEUED", result
+    assert len(collected) == 1
+    assert [call["operation"] for call in gateway.calls] == ["prepare", "confirm"]
+    assert gateway.calls[0]["arguments"]["readiness_snapshot_hash"] == collected[0]

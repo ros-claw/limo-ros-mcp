@@ -1387,6 +1387,25 @@ class LimoMCPService:
         self._remember_readiness(readiness)
         return {**snapshot, "readiness": readiness, "ok": readiness["ready"]}
 
+    def _prepare_navigation_readiness(
+        self, readiness_snapshot_hash: str | None, body_snapshot_hash: str
+    ) -> dict[str, Any]:
+        if readiness_snapshot_hash is not None or not body_snapshot_hash.strip():
+            return self._validate_readiness_reference(
+                readiness_snapshot_hash or "", body_snapshot_hash
+            )
+        try:
+            collection = self.patrol_readiness(body_snapshot_hash=body_snapshot_hash)
+        except Exception as exc:
+            return _control_error("navigation_readiness", exc)
+        readiness = collection.get("readiness")
+        if not isinstance(readiness, dict) or not isinstance(readiness.get("snapshot_hash"), str):
+            return self._navigation_block(
+                "LIMO_READINESS_UNAVAILABLE",
+                "Navigation readiness could not be collected from the robot.",
+            )
+        return self._validate_readiness_reference(readiness["snapshot_hash"], body_snapshot_hash)
+
     def validate_goal(self, **kwargs: Any) -> dict[str, Any]:
         result = self._goal_validator.validate(**kwargs)
         return {
@@ -1428,7 +1447,7 @@ class LimoMCPService:
         yaw: float,
         frame_id: str,
         body_snapshot_hash: str,
-        readiness_snapshot_hash: str,
+        readiness_snapshot_hash: str | None = None,
         route_policy_id: str = "lab-default",
         goal_tolerance_xy_m: float | None = None,
         goal_tolerance_yaw_rad: float | None = None,
@@ -1444,11 +1463,12 @@ class LimoMCPService:
         if isinstance(wait_timeout_sec, bool) or not 0.0 <= float(wait_timeout_sec) <= 30.0:
             raise ValueError("wait_timeout_sec must be within [0, 30]")
 
-        readiness_reference = self._validate_readiness_reference(
-            readiness_snapshot_hash, body_snapshot_hash
+        readiness_reference = await asyncio.to_thread(
+            self._prepare_navigation_readiness, readiness_snapshot_hash, body_snapshot_hash
         )
         if not readiness_reference["ok"]:
             return readiness_reference
+        readiness_hash = readiness_reference["readiness"]["snapshot_hash"]
         validation = self._goal_validator.validate(
             x=x,
             y=y,
@@ -1469,7 +1489,7 @@ class LimoMCPService:
         try:
             response = await self._gateway.request_navigation(
                 capability_id="limo.navigate_to_pose",
-                arguments=navigation_arguments(goal, validation, readiness_snapshot_hash),
+                arguments=navigation_arguments(goal, validation, readiness_hash),
                 execution_mode=mode,
                 body_snapshot_hash=body_snapshot_hash,
                 body_id="limo",
@@ -1490,7 +1510,7 @@ class LimoMCPService:
         yaw: float,
         frame_id: str,
         body_snapshot_hash: str,
-        readiness_snapshot_hash: str,
+        readiness_snapshot_hash: str | None = None,
         route_policy_id: str,
         goal_tolerance_xy_m: float | None,
         goal_tolerance_yaw_rad: float | None,
@@ -1499,11 +1519,12 @@ class LimoMCPService:
     ) -> dict[str, Any]:
         """Prepare one readiness-bound REAL navigation proposal for MCP elicitation."""
 
-        readiness_reference = self._validate_readiness_reference(
+        readiness_reference = self._prepare_navigation_readiness(
             readiness_snapshot_hash, body_snapshot_hash
         )
         if not readiness_reference["ok"]:
             return readiness_reference
+        readiness_hash = readiness_reference["readiness"]["snapshot_hash"]
         validation = self._goal_validator.validate(
             x=x,
             y=y,
@@ -1516,7 +1537,7 @@ class LimoMCPService:
         if not validation["ok"]:
             return validation
         goal = validation["normalized_goal"]
-        arguments = navigation_arguments(goal, validation, readiness_snapshot_hash)
+        arguments = navigation_arguments(goal, validation, readiness_hash)
         try:
             prepared = self._gateway.prepare_operator_action(
                 capability_id="limo.navigate_to_pose",
@@ -2392,7 +2413,7 @@ def build_mcp_server(
         y: float,
         yaw: float,
         body_snapshot_hash: str,
-        readiness_snapshot_hash: str,
+        readiness_snapshot_hash: str | None = None,
         frame_id: str = "map",
         route_policy_id: str = "lab-default",
         goal_tolerance_xy_m: float | None = None,
@@ -2407,7 +2428,8 @@ def build_mcp_server(
             exact_deadline = deadline_at or (
                 datetime.now(UTC) + timedelta(seconds=150)
             ).isoformat().replace("+00:00", "Z")
-            proposal = implementation.prepare_navigation_confirmation(
+            proposal = await asyncio.to_thread(
+                implementation.prepare_navigation_confirmation,
                 x=x,
                 y=y,
                 yaw=yaw,
