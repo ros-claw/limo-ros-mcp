@@ -24,6 +24,10 @@ MOTION_RESPONSE_GRACE_SEC = 3.0
 ODOMETRY_MAX_AGE_SEC = 3.0
 SCAN_MAX_AGE_SEC = 4.0
 RESULT_POLL_SEC = 0.1
+STOP_VERIFICATION_MAX_SEC = 2.5
+GOAL_TERMINAL_STATES = frozenset((2, 3, 4, 5, 8))
+GOAL_CANCELLED_STATES = frozenset((2, 8))
+GOAL_LOST = 9
 _CANCEL_REQUESTED = False
 try:
     STRING_TYPES = (basestring,)  # type: ignore[name-defined]  # noqa: F821
@@ -35,9 +39,25 @@ class RequestError(Exception):
     pass
 
 
+class NavigationError(RequestError):
+    def __init__(self, message, stop_evidence):
+        RequestError.__init__(self, message)
+        self.stop_evidence = stop_evidence
+
+
+def _wall_now():
+    # Python 2 on the LIMO uses Linux times(2) for elapsed real time.
+    return os.times()[4]
+
+
 def _request_cancel(_signum=None, _frame=None):
     global _CANCEL_REQUESTED
     _CANCEL_REQUESTED = True
+
+
+def _owner_is_alive():
+    expected = os.environ.get("ROSCLAW_LIMO_WORKER_PARENT_PID")
+    return expected is None or (expected.isdigit() and int(expected) == os.getppid())
 
 
 class MotionWatchdog:
@@ -299,6 +319,8 @@ def _preflight_observation(name, message, checked_ros_sec, max_age_sec):
 
 
 def _dispatch_goal(server, goal):
+    if not _owner_is_alive():
+        raise RequestError("navigation worker lost its daemon owner before move_base dispatch")
     if _CANCEL_REQUESTED:
         raise RequestError("navigation worker interrupted before move_base dispatch")
     server.send_goal(goal)
@@ -307,28 +329,97 @@ def _dispatch_goal(server, goal):
 def _wait_for_navigation_result(rospy, server, timeout_sec, watchdog):
     """Poll the action client so process signals and motion faults remain observable."""
 
-    deadline = time.time() + timeout_sec
-    while not rospy.is_shutdown() and time.time() < deadline:
-        if _CANCEL_REQUESTED:
+    deadline = _wall_now() + timeout_sec
+    while not rospy.is_shutdown() and _wall_now() < deadline:
+        if _CANCEL_REQUESTED or not _owner_is_alive():
             return "interrupted"
         if watchdog.commanded_without_motion():
             return "no_motion"
-        remaining = max(0.0, deadline - time.time())
-        if server.wait_for_result(rospy.Duration(min(RESULT_POLL_SEC, remaining))):
+        state = server.get_state()
+        if state in GOAL_TERMINAL_STATES and server.get_result() is not None:
             return "finished"
-    return "interrupted" if _CANCEL_REQUESTED or rospy.is_shutdown() else "timeout"
+        if state == GOAL_LOST:
+            return "lost"
+        time.sleep(RESULT_POLL_SEC)
+    if _CANCEL_REQUESTED or not _owner_is_alive() or rospy.is_shutdown():
+        return "interrupted"
+    return "timeout"
+
+
+def _ros_goal_id(server):
+    # Melodic SimpleActionClient retains the same handle used by cancel_goal().
+    return server.gh.comm_state_machine.action_goal.goal_id.id
+
+
+def _post_terminal_stopped_odometry(rospy, odometry_type, deadline, terminal_ros_sec):
+    last_source_sec = terminal_ros_sec
+    previous_stopped = False
+    while not rospy.is_shutdown():
+        remaining = deadline - _wall_now()
+        if remaining <= 0:
+            return None
+        try:
+            message = rospy.wait_for_message("/odom", odometry_type, timeout=remaining)
+        except rospy.ROSException:
+            return None
+        try:
+            observation = _preflight_observation(
+                "odometry", message, rospy.Time.now().to_sec(), ODOMETRY_MAX_AGE_SEC
+            )
+        except RequestError:
+            continue
+        source_sec = observation["source_time_sec"]
+        if source_sec <= last_source_sec:
+            continue
+        last_source_sec = source_sec
+        linear = math.hypot(message.twist.twist.linear.x, message.twist.twist.linear.y)
+        angular = abs(message.twist.twist.angular.z)
+        stopped = linear <= 0.03 and angular <= 0.08
+        if stopped and previous_stopped:
+            observation["linear_speed_mps"] = linear
+            observation["angular_speed_radps"] = angular
+            return observation
+        previous_stopped = stopped
+    return None
 
 
 def _cancel_goal_and_confirm_stop(rospy, server, odometry_type, timeout_sec):
-    """Cancel the active goal before allowing the one-shot worker to exit."""
+    """Record the exact goal's cancel result and post-terminal odometry separately."""
 
-    server.cancel_goal()
-    cancel_deadline = time.time() + min(1.0, timeout_sec)
-    while not rospy.is_shutdown() and time.time() < cancel_deadline:
-        remaining = max(0.0, cancel_deadline - time.time())
-        if server.wait_for_result(rospy.Duration(min(RESULT_POLL_SEC, remaining))):
+    deadline = _wall_now() + min(timeout_sec, STOP_VERIFICATION_MAX_SEC)
+    evidence = {
+        "ros_goal_id": None,
+        "cancel_requested": False,
+        "ros_goal_terminal_state": None,
+        "ros_goal_cancel_confirmed": False,
+        "stopped_odometry": None,
+        "physical_stop_observed": False,
+    }
+    try:
+        evidence["ros_goal_id"] = _ros_goal_id(server)
+    except AttributeError:
+        evidence["ros_goal_id"] = None
+    try:
+        server.cancel_goal()
+    except Exception as exc:
+        evidence["cancel_error"] = str(exc)
+        return evidence
+    evidence["cancel_requested"] = True
+    while not rospy.is_shutdown() and _wall_now() < deadline:
+        state = server.get_state()
+        if state in GOAL_TERMINAL_STATES and server.get_result() is not None:
+            evidence["ros_goal_terminal_state"] = int(state)
+            evidence["ros_goal_cancel_confirmed"] = (
+                bool(evidence["ros_goal_id"]) and state in GOAL_CANCELLED_STATES
+            )
+            evidence["stopped_odometry"] = _post_terminal_stopped_odometry(
+                rospy, odometry_type, deadline, rospy.Time.now().to_sec()
+            )
             break
-    return _wait_for_stopped_odometry(rospy, odometry_type, timeout_sec)
+        if state == GOAL_LOST:
+            break
+        time.sleep(RESULT_POLL_SEC)
+    return evidence
 
 
 def _amcl_is_post_dispatch(message, received_wall_time, dispatched_wall_time, dispatched_ros_sec):
@@ -344,8 +435,8 @@ def _amcl_is_post_dispatch(message, received_wall_time, dispatched_wall_time, di
 def _wait_for_post_dispatch_amcl(
     rospy, state, dispatched_wall_time, dispatched_ros_sec, timeout_sec
 ):
-    deadline = time.time() + timeout_sec
-    while not rospy.is_shutdown() and time.time() < deadline:
+    deadline = _wall_now() + timeout_sec
+    while not rospy.is_shutdown() and _wall_now() < deadline:
         message = state.get("message")
         received_wall_time = state.get("received_wall_time")
         if _amcl_is_post_dispatch(
@@ -355,13 +446,11 @@ def _wait_for_post_dispatch_amcl(
             dispatched_ros_sec,
         ):
             return message
-        rospy.sleep(0.02)
+        time.sleep(0.02)
     return None
 
 
 def _run_ros(request):
-    global _CANCEL_REQUESTED
-
     import actionlib
     import rospy
     import tf
@@ -371,9 +460,6 @@ def _run_ros(request):
     from nav_msgs.msg import Odometry
     from sensor_msgs.msg import LaserScan
 
-    _CANCEL_REQUESTED = False
-    previous_sigterm = signal.signal(signal.SIGTERM, _request_cancel)
-    previous_sigint = signal.signal(signal.SIGINT, _request_cancel)
     rospy.init_node("rosclaw_limo_navigation_worker", anonymous=True, disable_signals=True)
     server = actionlib.SimpleActionClient("/move_base", MoveBaseAction)
     amcl_subscriber = None
@@ -381,6 +467,7 @@ def _run_ros(request):
     odom_subscriber = None
     goal_dispatched = False
     goal_terminal = False
+    stop_evidence = None
     try:
         if not server.wait_for_server(rospy.Duration(request["server_timeout_sec"])):
             raise RequestError("/move_base action server unavailable")
@@ -461,25 +548,23 @@ def _run_ros(request):
             rospy, server, request["navigation_timeout_sec"], watchdog
         )
         if outcome != "finished":
-            _cancel_goal_and_confirm_stop(
+            stop_evidence = _cancel_goal_and_confirm_stop(
                 rospy, server, Odometry, request["verification_timeout_sec"]
             )
-            goal_terminal = True
             if outcome == "no_motion":
                 raise RequestError(
                     "LIMO motion command remained non-zero for %.1f sec without odometry response"
                     % MOTION_RESPONSE_GRACE_SEC
                 )
             if outcome == "interrupted":
-                raise RequestError("navigation worker interrupted; move_base goal cancelled")
-            raise RequestError("move_base timed out and the goal was cancelled")
+                raise RequestError("navigation worker interrupted")
+            if outcome == "lost":
+                raise RequestError("move_base result lost")
+            raise RequestError("move_base timed out")
         goal_terminal = True
         terminal_state = int(server.get_state())
         terminal_text = str(server.get_goal_status_text())
         if terminal_state != 3:
-            _cancel_goal_and_confirm_stop(
-                rospy, server, Odometry, request["verification_timeout_sec"]
-            )
             raise RequestError("move_base finished without SUCCEEDED: %s" % terminal_text)
 
         odom_after, stopped_linear, stopped_angular = _wait_for_stopped_odometry(
@@ -520,6 +605,7 @@ def _run_ros(request):
             "action_id": request["action_id"],
             "operation": request["operation"],
             "action_server": "/move_base",
+            "ros_goal_id": _ros_goal_id(server),
             "terminal_state": terminal_state,
             "terminal_text": terminal_text,
             "preflight_started_wall_time": preflight_started,
@@ -573,19 +659,21 @@ def _run_ros(request):
                 "physical_motion_independently_observed": False,
             },
         }
-    finally:
-        if goal_dispatched and not goal_terminal:
-            try:  # noqa: SIM105 - contextlib.suppress is unavailable on Python 2.
-                _cancel_goal_and_confirm_stop(
+    except Exception as exc:
+        if not goal_dispatched:
+            raise
+        if stop_evidence is None and not goal_terminal:
+            try:
+                stop_evidence = _cancel_goal_and_confirm_stop(
                     rospy, server, Odometry, request["verification_timeout_sec"]
                 )
-            except Exception:
-                pass
+            except Exception as stop_exc:
+                stop_evidence = {"cancel_error": str(stop_exc), "physical_stop_observed": False}
+        raise NavigationError(str(exc), stop_evidence)
+    finally:
         for subscriber in (odom_subscriber, command_subscriber, amcl_subscriber):
             if subscriber is not None:
                 subscriber.unregister()
-        signal.signal(signal.SIGTERM, previous_sigterm)
-        signal.signal(signal.SIGINT, previous_sigint)
 
 
 def main():
@@ -595,13 +683,29 @@ def main():
     request = validate_request(json.loads(raw_bytes))
     if os.environ.get("ROSCLAW_LIMO_VALIDATE_ONLY") == "1":
         return {"protocol": PROTOCOL, "ok": True, "validated_request": request}
-    return _run_ros(request)
+    try:
+        return _run_ros(request)
+    except NavigationError as exc:
+        return {
+            "protocol": PROTOCOL,
+            "ok": False,
+            "accepted": True,
+            "action_id": request["action_id"],
+            "operation": request["operation"],
+            "error_code": "LIMO_NAVIGATION_WORKER_FAILED",
+            "error": str(exc),
+            "stop_evidence": exc.stop_evidence,
+        }
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, _request_cancel)
+    signal.signal(signal.SIGINT, _request_cancel)
     try:
         result = main()
         print(json.dumps(result, sort_keys=True, separators=(",", ":")))
+        if result.get("ok") is not True:
+            sys.exit(1)
     except Exception as exc:
         print(
             json.dumps(

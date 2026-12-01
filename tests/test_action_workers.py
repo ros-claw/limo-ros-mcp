@@ -432,8 +432,9 @@ def test_navigation_worker_waits_for_post_dispatch_amcl(monkeypatch) -> None:
             state["received_wall_time"] = 10.1
 
     clock = iter([10.0, 10.0, 10.2])
-    monkeypatch.setattr(NAVIGATION.time, "time", lambda: next(clock))
     rospy = FakeRospy()
+    monkeypatch.setattr(NAVIGATION, "_wall_now", lambda: next(clock))
+    monkeypatch.setattr(NAVIGATION.time, "sleep", rospy.sleep)
 
     observed = NAVIGATION._wait_for_post_dispatch_amcl(rospy, state, 10.0, 100.0, 1.0)
 
@@ -451,12 +452,9 @@ def test_navigation_worker_returns_none_when_post_dispatch_amcl_is_event_silent(
         def is_shutdown() -> bool:
             return False
 
-        @staticmethod
-        def sleep(_duration: float) -> None:
-            pass
-
     clock = iter([10.0, 10.0, 10.2])
-    monkeypatch.setattr(NAVIGATION.time, "time", lambda: next(clock))
+    monkeypatch.setattr(NAVIGATION, "_wall_now", lambda: next(clock))
+    monkeypatch.setattr(NAVIGATION.time, "sleep", lambda _: None)
 
     observed = NAVIGATION._wait_for_post_dispatch_amcl(FakeRospy(), state, 10.0, 100.0, 0.1)
 
@@ -731,3 +729,79 @@ def test_navigation_preflight_records_ros_source_age() -> None:
         "checked_time_sec": 12.0,
         "age_sec": 2.0,
     }
+
+
+def test_navigation_result_is_wall_bounded_when_ros_clock_is_frozen(monkeypatch) -> None:
+    clock = iter([0.0, 0.0, 0.1, 0.2])
+    monkeypatch.setattr(NAVIGATION, "_wall_now", lambda: next(clock), raising=False)
+    monkeypatch.setattr(NAVIGATION.time, "sleep", lambda _: None)
+    monkeypatch.setattr(NAVIGATION, "_CANCEL_REQUESTED", False)
+    rospy = SimpleNamespace(is_shutdown=lambda: False)
+    server = SimpleNamespace(get_state=lambda: 1, get_result=lambda: None)
+    watchdog = SimpleNamespace(commanded_without_motion=lambda: False)
+
+    assert NAVIGATION._wait_for_navigation_result(rospy, server, 0.2, watchdog) == "timeout"
+
+
+def test_navigation_refuses_dispatch_and_wakes_wait_when_owner_exits(monkeypatch) -> None:
+    monkeypatch.setenv("ROSCLAW_LIMO_WORKER_PARENT_PID", "105")
+    monkeypatch.setattr(NAVIGATION.os, "getppid", lambda: 1)
+    monkeypatch.setattr(NAVIGATION, "_CANCEL_REQUESTED", False)
+    server = SimpleNamespace()
+    rospy = SimpleNamespace(is_shutdown=lambda: False)
+    watchdog = SimpleNamespace(commanded_without_motion=lambda: False)
+
+    with pytest.raises(NAVIGATION.RequestError, match="owner.*before.*dispatch"):
+        NAVIGATION._dispatch_goal(server, object())
+    assert NAVIGATION._wait_for_navigation_result(rospy, server, 10.0, watchdog) == "interrupted"
+
+
+@pytest.mark.parametrize(("state", "confirmed"), [(2, True), (8, True), (3, False), (9, False)])
+def test_navigation_stop_evidence_distinguishes_goal_result_from_odometry(
+    monkeypatch, state: int, confirmed: bool
+) -> None:
+    calls = []
+    goal_id = SimpleNamespace(id="ros-goal-owned-by-worker")
+    server = SimpleNamespace(
+        gh=SimpleNamespace(
+            comm_state_machine=SimpleNamespace(action_goal=SimpleNamespace(goal_id=goal_id))
+        ),
+        cancel_goal=lambda: calls.append("cancel_goal"),
+        get_state=lambda: state,
+        get_result=lambda: object() if state != 9 else None,
+    )
+    rospy = SimpleNamespace(
+        is_shutdown=lambda: False,
+        Time=SimpleNamespace(now=lambda: SimpleNamespace(to_sec=lambda: 30.0)),
+    )
+    samples = []
+    for source_time in (29.0, 30.1, 30.1, 30.2):
+        sample = _navigation_message()
+        sample.header.stamp = SimpleNamespace(to_sec=lambda value=source_time: value)
+        samples.append(sample)
+    messages = iter(samples)
+    rospy.ROSException = type("ROSException", (Exception,), {})
+    # Each polling read uses a wall clock even when ROS time is held still.
+    wall_clock = iter(index / 100.0 for index in range(500))
+    monkeypatch.setattr(NAVIGATION, "_wall_now", lambda: next(wall_clock), raising=False)
+    rospy.Time.now = lambda: SimpleNamespace(to_sec=lambda: 30.2 if calls.count("odom") else 30.0)
+
+    def receive(*_args, **_kwargs):
+        calls.append("odom")
+        return next(messages)
+
+    rospy.wait_for_message = receive
+
+    evidence = NAVIGATION._cancel_goal_and_confirm_stop(rospy, server, object(), 2.0)
+
+    assert calls[0] == "cancel_goal"
+    assert evidence["ros_goal_id"] == goal_id.id
+    assert evidence["ros_goal_cancel_confirmed"] is confirmed
+    assert evidence["ros_goal_terminal_state"] == (None if state == 9 else state)
+    assert evidence["physical_stop_observed"] is False
+    if state == 9:
+        assert evidence["stopped_odometry"] is None
+        assert calls == ["cancel_goal"]
+    else:
+        assert evidence["stopped_odometry"]["source_time_sec"] == 30.2
+        assert calls.count("odom") == 4
