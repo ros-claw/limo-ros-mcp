@@ -20,6 +20,9 @@ MIN_OBSERVED_ROTATION_RAD = 0.03
 MOTION_COMMAND_LINEAR_THRESHOLD_MPS = 0.03
 MOTION_COMMAND_ANGULAR_THRESHOLD_RADPS = 0.08
 MOTION_RESPONSE_GRACE_SEC = 3.0
+# Match the odometry and lidar freshness bounds in limo_readiness_policy.yaml.
+ODOMETRY_MAX_AGE_SEC = 3.0
+SCAN_MAX_AGE_SEC = 4.0
 RESULT_POLL_SEC = 0.1
 _CANCEL_REQUESTED = False
 try:
@@ -277,6 +280,30 @@ def _wait_for_stopped_odometry(rospy, odometry_type, timeout_sec):
     raise RequestError("base did not report a stopped odometry state")
 
 
+def _preflight_observation(name, message, checked_ros_sec, max_age_sec):
+    try:
+        source_ros_sec = _finite(name + " stamp", message.header.stamp.to_sec())
+    except (AttributeError, TypeError, ValueError):
+        raise RequestError("%s has no usable ROS source timestamp" % name)
+    age_sec = checked_ros_sec - source_ros_sec
+    if source_ros_sec <= 0 or age_sec < 0:
+        raise RequestError("%s timestamp is outside the current ROS clock" % name)
+    if age_sec > max_age_sec:
+        raise RequestError("%s observation is stale (%.3f sec)" % (name, age_sec))
+    return {
+        "clock_domain": "ros",
+        "source_time_sec": source_ros_sec,
+        "checked_time_sec": checked_ros_sec,
+        "age_sec": age_sec,
+    }
+
+
+def _dispatch_goal(server, goal):
+    if _CANCEL_REQUESTED:
+        raise RequestError("navigation worker interrupted before move_base dispatch")
+    server.send_goal(goal)
+
+
 def _wait_for_navigation_result(rospy, server, timeout_sec, watchdog):
     """Poll the action client so process signals and motion faults remain observable."""
 
@@ -368,6 +395,7 @@ def _run_ros(request):
             "/amcl_pose", PoseWithCovarianceStamped, capture_amcl, queue_size=1
         )
         preflight_started = time.time()
+        preflight_ros_started = rospy.Time.now().to_sec()
         scan = rospy.wait_for_message("/scan", LaserScan, timeout=2.0)
         odom_before = rospy.wait_for_message("/odom", Odometry, timeout=2.0)
         status = rospy.wait_for_message("/limo_status", LimoStatus, timeout=2.0)
@@ -417,9 +445,17 @@ def _run_ros(request):
             "/odom", Odometry, watchdog.observe_odometry, queue_size=1
         )
         amcl_observed_before_dispatch = amcl_state.get("message") is not None
-        dispatched_ros_sec = rospy.Time.now().to_sec()
+        dispatched_ros_sec = _finite("current ROS time", rospy.Time.now().to_sec())
+        if dispatched_ros_sec <= preflight_ros_started:
+            raise RequestError("ROS clock did not advance during navigation preflight")
+        source_observations = {
+            "odometry": _preflight_observation(
+                "odometry", odom_before, dispatched_ros_sec, ODOMETRY_MAX_AGE_SEC
+            ),
+            "scan": _preflight_observation("scan", scan, dispatched_ros_sec, SCAN_MAX_AGE_SEC),
+        }
         dispatched_wall = time.time()
-        server.send_goal(goal)
+        _dispatch_goal(server, goal)
         goal_dispatched = True
         outcome = _wait_for_navigation_result(
             rospy, server, request["navigation_timeout_sec"], watchdog
@@ -490,6 +526,7 @@ def _run_ros(request):
             "dispatched_wall_time": dispatched_wall,
             "completed_wall_time": time.time(),
             "preflight": {
+                "source_observations": source_observations,
                 "amcl_pose_observed_before_dispatch": amcl_observed_before_dispatch,
                 "odom_frame_id": odom_before.header.frame_id,
                 "lidar_range_count": len(scan.ranges),

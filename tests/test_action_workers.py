@@ -11,7 +11,7 @@ import subprocess
 import sys
 from io import StringIO
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -702,3 +702,32 @@ def test_worker_validate_only_subprocess(worker: str, payload: dict[str, object]
     assert completed.returncode == 0, completed.stderr
     result = json.loads(completed.stdout)
     assert result["ok"] is True
+
+
+def test_navigation_does_not_send_goal_after_preflight_interruption(monkeypatch) -> None:
+    calls = []
+
+    class ActionServer:
+        def send_goal(self, goal):
+            calls.append(goal)
+
+    monkeypatch.setattr(NAVIGATION, "_CANCEL_REQUESTED", True)
+    with pytest.raises(NAVIGATION.RequestError, match="before move_base dispatch"):
+        NAVIGATION._dispatch_goal(ActionServer(), object())
+    assert calls == []
+
+
+def test_navigation_preflight_rejects_stale_sensor_stamp() -> None:
+    message = SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace(to_sec=lambda: 8.0)))
+    with pytest.raises(NAVIGATION.RequestError, match="odometry.*stale"):
+        NAVIGATION._preflight_observation("odometry", message, 12.0, 3.0)
+
+
+def test_navigation_preflight_records_ros_source_age() -> None:
+    message = SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace(to_sec=lambda: 10.0)))
+    assert NAVIGATION._preflight_observation("scan", message, 12.0, 4.0) == {
+        "clock_domain": "ros",
+        "source_time_sec": 10.0,
+        "checked_time_sec": 12.0,
+        "age_sec": 2.0,
+    }
