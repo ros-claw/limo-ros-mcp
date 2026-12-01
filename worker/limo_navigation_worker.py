@@ -23,7 +23,7 @@ MOTION_RESPONSE_GRACE_SEC = 3.0
 # Match the odometry and lidar freshness bounds in limo_readiness_policy.yaml.
 ODOMETRY_MAX_AGE_SEC = 3.0
 SCAN_MAX_AGE_SEC = 4.0
-FINAL_TRANSFORM_MAX_AGE_SEC = 3.0
+MAP_TRANSFORM_MAX_AGE_SEC = 3.0
 RESULT_POLL_SEC = 0.1
 STOP_VERIFICATION_MAX_SEC = 2.5
 GOAL_TERMINAL_STATES = frozenset((2, 3, 4, 5, 8))
@@ -314,10 +314,34 @@ def _timestamp_observation(name, stamp, checked_ros_sec, max_age_sec):
     }
 
 
+def _read_preflight_map_transforms(listener):
+    # AMCL postdates map->odom by transform_tolerance. Use the complete
+    # map->base_link chain's latest common time for both lookups.
+    stamp = listener.getLatestCommonTime("map", "base_link")
+    map_to_odom = listener.lookupTransform("map", "odom", stamp)
+    map_to_base = listener.lookupTransform("map", "base_link", stamp)
+    return map_to_odom, map_to_base, stamp
+
+
+def _navigation_source_observations(odometry, scan, transform_stamp, checked_ros_sec):
+    return {
+        "odometry": _preflight_observation(
+            "odometry", odometry, checked_ros_sec, ODOMETRY_MAX_AGE_SEC
+        ),
+        "scan": _preflight_observation("scan", scan, checked_ros_sec, SCAN_MAX_AGE_SEC),
+        "map_transform": _timestamp_observation(
+            "preflight map transform",
+            transform_stamp,
+            checked_ros_sec,
+            MAP_TRANSFORM_MAX_AGE_SEC,
+        ),
+    }
+
+
 def _final_map_transform(rospy, listener, dispatched_ros_sec):
     stamp = listener.getLatestCommonTime("map", "base_link")
     observed = _timestamp_observation(
-        "final map transform", stamp, rospy.Time.now().to_sec(), FINAL_TRANSFORM_MAX_AGE_SEC
+        "final map transform", stamp, rospy.Time.now().to_sec(), MAP_TRANSFORM_MAX_AGE_SEC
     )
     if observed["source_time_sec"] <= dispatched_ros_sec:
         raise RequestError("final map transform predates navigation dispatch")
@@ -349,6 +373,11 @@ def _dispatch_goal(server, goal, action_id=None):
             record_file.write(record)
             record_file.flush()
             os.fsync(record_file.fileno())
+        directory = os.open(os.path.dirname(record_path) or ".", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
         _require_dispatch_owner()
         publish_goal(message)
 
@@ -593,8 +622,7 @@ def _run_ros(request):
         listener = tf.TransformListener()
         listener.waitForTransform("map", "odom", rospy.Time(0), rospy.Duration(2.0))
         listener.waitForTransform("map", "base_link", rospy.Time(0), rospy.Duration(2.0))
-        map_to_odom = listener.lookupTransform("map", "odom", rospy.Time(0))
-        map_to_base_before = listener.lookupTransform("map", "base_link", rospy.Time(0))
+        map_to_odom, map_to_base_before, transform_stamp = _read_preflight_map_transforms(listener)
 
         pose = request["target_pose"]
         map_pose_before = _pose_from_transform(map_to_base_before[0], map_to_base_before[1])
@@ -633,12 +661,9 @@ def _run_ros(request):
         dispatched_ros_sec = _finite("current ROS time", rospy.Time.now().to_sec())
         if dispatched_ros_sec <= preflight_ros_started:
             raise RequestError("ROS clock did not advance during navigation preflight")
-        source_observations = {
-            "odometry": _preflight_observation(
-                "odometry", odom_before, dispatched_ros_sec, ODOMETRY_MAX_AGE_SEC
-            ),
-            "scan": _preflight_observation("scan", scan, dispatched_ros_sec, SCAN_MAX_AGE_SEC),
-        }
+        source_observations = _navigation_source_observations(
+            odom_before, scan, transform_stamp, dispatched_ros_sec
+        )
         dispatched_wall = time.time()
         _dispatch_goal(server, goal, action_id=request["action_id"])
         goal_dispatched = True

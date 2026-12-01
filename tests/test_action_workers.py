@@ -6,6 +6,7 @@ import importlib.util
 import json
 import math
 import os
+import stat
 import struct
 import subprocess
 import sys
@@ -748,6 +749,32 @@ def test_navigation_preflight_rejects_stale_sensor_stamp() -> None:
         NAVIGATION._preflight_observation("odometry", message, 12.0, 3.0)
 
 
+def test_navigation_cannot_dispatch_without_durable_goal_directory(tmp_path, monkeypatch):
+    record = tmp_path / "goal.json"
+    monkeypatch.setenv("ROSCLAW_LIMO_GOAL_RECORD", str(record))
+    published = []
+    original_fsync = NAVIGATION.os.fsync
+
+    def fail_directory_sync(descriptor):
+        if stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            raise OSError("injected directory sync failure")
+        original_fsync(descriptor)
+
+    monkeypatch.setattr(NAVIGATION.os, "fsync", fail_directory_sync)
+    manager = SimpleNamespace(send_goal_fn=published.append)
+    manager.register_send_goal_fn = lambda callback: setattr(manager, "send_goal_fn", callback)
+    server = SimpleNamespace(
+        action_client=SimpleNamespace(manager=manager),
+        send_goal=lambda _: manager.send_goal_fn(
+            SimpleNamespace(goal_id=SimpleNamespace(id="goal-without-journal"))
+        ),
+    )
+
+    with pytest.raises(OSError, match="directory sync failure"):
+        NAVIGATION._dispatch_goal(server, object(), action_id="original-action")
+    assert published == []
+
+
 def test_navigation_preflight_records_ros_source_age() -> None:
     message = SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace(to_sec=lambda: 10.0)))
     assert NAVIGATION._preflight_observation("scan", message, 12.0, 4.0) == {
@@ -756,6 +783,38 @@ def test_navigation_preflight_records_ros_source_age() -> None:
         "checked_time_sec": 12.0,
         "age_sec": 2.0,
     }
+
+
+@pytest.mark.parametrize("tf_time", [0.0, 15.5, 21.0])
+def test_navigation_preflight_refuses_invalid_map_transform_before_dispatch(tf_time: float) -> None:
+    scan_stamp = SimpleNamespace(to_sec=lambda: 19.0)
+    scan = SimpleNamespace(header=SimpleNamespace(stamp=scan_stamp))
+    bad_stamp = SimpleNamespace(to_sec=lambda: tf_time)
+    with pytest.raises(NAVIGATION.RequestError, match="preflight map transform"):
+        NAVIGATION._navigation_source_observations(scan, scan, bad_stamp, 20.0)
+
+
+def test_navigation_preflight_uses_the_transforms_it_timestamps() -> None:
+    lookups = []
+    # The AMCL map->odom edge can be postdated. The composed chain is
+    # observed at the earlier odometry timestamp and both lookups use it.
+    stamps = {
+        "odom": SimpleNamespace(to_sec=lambda: 20.1),
+        "base_link": SimpleNamespace(to_sec=lambda: 19.0),
+    }
+    listener = SimpleNamespace(
+        getLatestCommonTime=lambda parent, child: stamps[child],
+        lookupTransform=lambda *args: lookups.append(args) or (args[1],),
+    )
+    scan = SimpleNamespace(header=SimpleNamespace(stamp=stamps["base_link"]))
+
+    odom, base_link, observed_stamp = NAVIGATION._read_preflight_map_transforms(listener)
+    evidence = NAVIGATION._navigation_source_observations(scan, scan, observed_stamp, 20.0)
+
+    assert (odom, base_link) == (("odom",), ("base_link",))
+    assert lookups == [("map", frame, stamps["base_link"]) for frame in stamps]
+    assert evidence["map_transform"]["source_time_sec"] == 19.0
+    assert evidence["map_transform"]["age_sec"] == 1.0
 
 
 @pytest.mark.parametrize("tf_time", [13.0, 19.0, 21.0])
