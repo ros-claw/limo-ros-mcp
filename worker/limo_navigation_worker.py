@@ -10,6 +10,7 @@ import math
 import os
 import signal
 import sys
+import threading
 import time
 
 PROTOCOL = "rosclaw.limo.worker.v1"
@@ -24,6 +25,8 @@ MOTION_RESPONSE_GRACE_SEC = 3.0
 ODOMETRY_MAX_AGE_SEC = 3.0
 SCAN_MAX_AGE_SEC = 4.0
 MAP_TRANSFORM_MAX_AGE_SEC = 3.0
+ROS_CLOCK_STALL_SEC = 1.0
+ROS_CLOCK_FORWARD_SKEW_SEC = 1.0
 RESULT_POLL_SEC = 0.1
 STOP_VERIFICATION_MAX_SEC = 2.5
 GOAL_TERMINAL_STATES = frozenset((2, 3, 4, 5, 8))
@@ -71,7 +74,7 @@ class MotionWatchdog:
         self.motion_observed = False
 
     def observe_command(self, message, observed_at=None):
-        observed_at = time.time() if observed_at is None else float(observed_at)
+        observed_at = _wall_now() if observed_at is None else float(observed_at)
         linear = math.hypot(message.linear.x, message.linear.y)
         angular = abs(message.angular.z)
         if (
@@ -94,7 +97,7 @@ class MotionWatchdog:
             self.motion_observed = True
 
     def commanded_without_motion(self, observed_at=None):
-        observed_at = time.time() if observed_at is None else float(observed_at)
+        observed_at = _wall_now() if observed_at is None else float(observed_at)
         return (
             self.first_nonzero_command_at is not None
             and not self.motion_observed
@@ -338,6 +341,123 @@ def _navigation_source_observations(odometry, scan, transform_stamp, checked_ros
     }
 
 
+class NavigationFreshness:
+    """Keep source timestamps and local progress separate for one ROS clock epoch."""
+
+    max_ages = {
+        "odometry": ODOMETRY_MAX_AGE_SEC,
+        "scan": SCAN_MAX_AGE_SEC,
+        "map transform": MAP_TRANSFORM_MAX_AGE_SEC,
+    }
+
+    def __init__(self, rospy):
+        self.rospy = rospy
+        self.lock = threading.Lock()
+        self.ros_at_progress = None
+        self.elapsed_at_progress = None
+        self.clock_error = None
+        self.source_error = None
+        self.sources = {}
+        self.require_clock()
+
+    def _clock(self, elapsed):
+        if self.clock_error is not None:
+            raise RequestError(self.clock_error)
+        try:
+            now = _finite("ROS clock", self.rospy.Time.now().to_sec())
+            if now <= 0:
+                raise RequestError("ROS clock has no positive time")
+            if self.ros_at_progress is not None:
+                advanced = now - self.ros_at_progress
+                waited = elapsed - self.elapsed_at_progress
+                if advanced < 0:
+                    raise RequestError(
+                        "ROS clock moved backwards during navigation (%.3f to %.3f)"
+                        % (self.ros_at_progress, now)
+                    )
+                if advanced > waited + ROS_CLOCK_FORWARD_SKEW_SEC:
+                    raise RequestError(
+                        "ROS clock jumped forwards during navigation (%.3f ROS sec in %.3f elapsed sec)"
+                        % (advanced, waited)
+                    )
+                if advanced == 0 and waited >= ROS_CLOCK_STALL_SEC:
+                    raise RequestError(
+                        "ROS clock stopped advancing during navigation (%.3f elapsed sec)" % waited
+                    )
+            if now != self.ros_at_progress:
+                self.ros_at_progress = now
+                self.elapsed_at_progress = elapsed
+            return now
+        except RequestError as exc:
+            self.clock_error = str(exc)
+            raise
+
+    def require_clock(self):
+        with self.lock:
+            return self._clock(_wall_now())
+
+    def seed(self, observations):
+        with self.lock:
+            elapsed = _wall_now()
+            self.sources = {
+                name: (observations[name.replace(" ", "_")]["source_time_sec"], elapsed)
+                for name in self.max_ages
+            }
+
+    def _record(self, source, stamp, now, elapsed):
+        try:
+            stamp = _finite("active " + source + " stamp", stamp.to_sec())
+        except (RequestError, AttributeError):
+            return False
+        if stamp > now:
+            self.source_error = "active %s timestamp is outside the current ROS clock" % source
+            return False
+        previous = self.sources.get(source)
+        if stamp <= 0 or now - stamp > self.max_ages[source] or (
+            previous is not None and stamp <= previous[0]
+        ):
+            return False
+        self.sources[source] = (stamp, elapsed)
+        return True
+
+    def observe(self, source, message):
+        with self.lock:
+            try:
+                elapsed = _wall_now()
+                now = self._clock(elapsed)
+                return self._record(source, message.header.stamp, now, elapsed)
+            except (RequestError, AttributeError):
+                return False
+
+    def require_sources(self, read_transform_stamp):
+        self.require_clock()
+        try:
+            stamp = read_transform_stamp()
+        except Exception as exc:
+            raise RequestError("active map transform is unavailable: %s" % exc)
+        with self.lock:
+            elapsed = _wall_now()
+            now = self._clock(elapsed)
+            if self.source_error is not None:
+                raise RequestError(self.source_error)
+            transform = _timestamp_observation(
+                "active map transform", stamp, now, MAP_TRANSFORM_MAX_AGE_SEC
+            )
+            previous_transform = self.sources.get("map transform")
+            if previous_transform is not None and transform["source_time_sec"] < previous_transform[0]:
+                raise RequestError("active map transform timestamp moved backwards")
+            self._record("map transform", stamp, now, elapsed)
+            for name, max_age in self.max_ages.items():
+                source = self.sources.get(name)
+                if source is None:
+                    raise RequestError("active %s is unavailable" % name)
+                if elapsed - source[1] >= max_age:
+                    raise RequestError("active %s did not advance within %.1f sec" % (name, max_age))
+                age = now - source[0]
+                if not 0 <= age <= max_age:
+                    raise RequestError("active %s ROS age is outside bounds (%.3f sec)" % (name, age))
+
+
 def _final_map_transform(rospy, listener, dispatched_ros_sec):
     stamp = listener.getLatestCommonTime("map", "base_link")
     observed = _timestamp_observation(
@@ -388,13 +508,17 @@ def _dispatch_goal(server, goal, action_id=None):
         manager.register_send_goal_fn(publish_goal)
 
 
-def _wait_for_navigation_result(rospy, server, timeout_sec, watchdog, controller=None, gate=None):
+def _wait_for_navigation_result(
+    rospy, server, timeout_sec, watchdog, controller=None, gate=None, freshness=None, listener=None
+):
     """Poll the action client so process signals and motion faults remain observable."""
 
     deadline = _wall_now() + timeout_sec
     while not rospy.is_shutdown() and _wall_now() < deadline:
         if _CANCEL_REQUESTED or not _owner_is_alive():
             return "interrupted"
+        if freshness is not None:
+            freshness.require_sources(lambda: listener.getLatestCommonTime("map", "base_link"))
         if watchdog.commanded_without_motion():
             return "no_motion"
         state = server.get_state()
@@ -419,20 +543,28 @@ def _ros_goal_id(server):
     return server.gh.comm_state_machine.action_goal.goal_id.id
 
 
-def _post_terminal_stopped_odometry(rospy, odometry_type, deadline, terminal_ros_sec):
+def _post_terminal_stopped_odometry(rospy, odometry_type, deadline, terminal_ros_sec, freshness=None):
     last_source_sec = terminal_ros_sec
     previous_stopped = False
     while not rospy.is_shutdown():
         remaining = deadline - _wall_now()
         if remaining <= 0:
             return None, None
+        if freshness is not None:
+            try:
+                freshness.require_clock()
+            except RequestError:
+                return None, None
         try:
             message = rospy.wait_for_message("/odom", odometry_type, timeout=remaining)
         except rospy.ROSException:
             return None, None
         try:
+            checked_ros_sec = (
+                freshness.require_clock() if freshness is not None else rospy.Time.now().to_sec()
+            )
             observation = _preflight_observation(
-                "odometry", message, rospy.Time.now().to_sec(), ODOMETRY_MAX_AGE_SEC
+                "odometry", message, checked_ros_sec, ODOMETRY_MAX_AGE_SEC
             )
         except RequestError:
             continue
@@ -451,7 +583,7 @@ def _post_terminal_stopped_odometry(rospy, odometry_type, deadline, terminal_ros
     return None, None
 
 
-def _cancel_goal_and_confirm_stop(rospy, server, odometry_type, timeout_sec):
+def _cancel_goal_and_confirm_stop(rospy, server, odometry_type, timeout_sec, freshness=None):
     """Record the exact goal's cancel result and post-terminal odometry separately."""
 
     deadline = _wall_now() + min(timeout_sec, STOP_VERIFICATION_MAX_SEC)
@@ -481,7 +613,7 @@ def _cancel_goal_and_confirm_stop(rospy, server, odometry_type, timeout_sec):
                 bool(evidence["ros_goal_id"]) and state in GOAL_CANCELLED_STATES
             )
             _, evidence["stopped_odometry"] = _post_terminal_stopped_odometry(
-                rospy, odometry_type, deadline, rospy.Time.now().to_sec()
+                rospy, odometry_type, deadline, rospy.Time.now().to_sec(), freshness=freshness
             )
             break
         if state == GOAL_LOST:
@@ -606,6 +738,7 @@ def _run_ros(request):
     command_subscriber = None
     gate_subscriber = None
     odom_subscriber = None
+    scan_subscriber = None
     goal_dispatched = False
     goal_terminal = False
     goal_id = None
@@ -630,7 +763,8 @@ def _run_ros(request):
             "/amcl_pose", PoseWithCovarianceStamped, capture_amcl, queue_size=1
         )
         preflight_started = time.time()
-        preflight_ros_started = rospy.Time.now().to_sec()
+        freshness = NavigationFreshness(rospy)
+        preflight_ros_started = freshness.require_clock()
         scan = rospy.wait_for_message("/scan", LaserScan, timeout=2.0)
         odom_before = rospy.wait_for_message("/odom", Odometry, timeout=2.0)
         status = rospy.wait_for_message("/limo_status", LimoStatus, timeout=2.0)
@@ -675,34 +809,45 @@ def _run_ros(request):
         command_subscriber = rospy.Subscriber(
             NAVIGATION_COMMAND, Twist, watchdog.observe_command, queue_size=1
         )
-        odom_subscriber = rospy.Subscriber(
-            "/odom", Odometry, watchdog.observe_odometry, queue_size=1
-        )
         amcl_observed_before_dispatch = amcl_state.get("message") is not None
         graph = rosgraph.Master(rospy.get_name()).getSystemState()
         boot_id = gate.available_epoch()
         if boot_id is None or not correct_graph(graph, observer=rospy.get_name()):
             raise RequestError("LIMO controller navigation gate or command routing is unavailable")
         controller = ControllerLease(LEASE_PATH, boot_id)
-        dispatched_ros_sec = _finite("current ROS time", rospy.Time.now().to_sec())
+        dispatched_ros_sec = freshness.require_clock()
         if dispatched_ros_sec <= preflight_ros_started:
             raise RequestError("ROS clock did not advance during navigation preflight")
         source_observations = _navigation_source_observations(
             odom_before, scan, transform_stamp, dispatched_ros_sec
         )
+        freshness.seed(source_observations)
+
+        def capture_odometry(message):
+            if freshness.observe("odometry", message):
+                watchdog.observe_odometry(message)
+
+        def capture_scan(message):
+            if message.ranges:
+                freshness.observe("scan", message)
+
+        odom_subscriber = rospy.Subscriber("/odom", Odometry, capture_odometry, queue_size=1)
+        scan_subscriber = rospy.Subscriber("/scan", LaserScan, capture_scan, queue_size=1)
+        freshness.require_sources(lambda: listener.getLatestCommonTime("map", "base_link"))
         dispatched_wall = time.time()
         _dispatch_goal(server, goal, action_id=request["action_id"])
         goal_dispatched = True
         goal_id = _ros_goal_id(server)
         try:
             outcome = _wait_for_navigation_result(
-                rospy, server, request["navigation_timeout_sec"], watchdog, controller, gate
+                rospy, server, request["navigation_timeout_sec"], watchdog, controller, gate,
+                freshness, listener,
             )
         finally:
             controller.stop()
         if outcome != "finished":
             stop_evidence = _cancel_goal_and_confirm_stop(
-                rospy, server, Odometry, request["verification_timeout_sec"]
+                rospy, server, Odometry, request["verification_timeout_sec"], freshness=freshness
             )
             if outcome == "no_motion":
                 raise RequestError(
@@ -727,6 +872,7 @@ def _run_ros(request):
             Odometry,
             _wall_now() + request["verification_timeout_sec"],
             rospy.Time.now().to_sec(),
+            freshness=freshness,
         )
         if stopped_odometry is None:
             raise RequestError("base did not report fresh stopped odometry after goal completion")
@@ -740,6 +886,7 @@ def _run_ros(request):
         map_to_base_after, final_transform_evidence = _final_map_transform(
             rospy, listener, dispatched_ros_sec
         )
+        freshness.require_clock()
         observed, observed_source, auxiliary_amcl = _final_pose_evidence(
             map_to_base_after, amcl_after
         )
@@ -835,13 +982,15 @@ def _run_ros(request):
         if stop_evidence is None and not goal_terminal:
             try:
                 stop_evidence = _cancel_goal_and_confirm_stop(
-                    rospy, server, Odometry, request["verification_timeout_sec"]
+                    rospy, server, Odometry, request["verification_timeout_sec"], freshness=freshness
                 )
             except Exception as stop_exc:
                 stop_evidence = {"cancel_error": str(stop_exc), "physical_stop_observed": False}
         raise NavigationError(str(exc), stop_evidence)
     finally:
-        for subscriber in (odom_subscriber, command_subscriber, amcl_subscriber, gate_subscriber):
+        for subscriber in (
+            odom_subscriber, scan_subscriber, command_subscriber, amcl_subscriber, gate_subscriber
+        ):
             if subscriber is not None:
                 subscriber.unregister()
 
