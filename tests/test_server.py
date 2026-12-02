@@ -1500,8 +1500,47 @@ async def test_navigation_retry_recovers_existing_action_before_refresh_or_confi
         context=FakeElicitationContext(accepted=True),
         convert_result=False,
     )
-    assert result["action_id"] == action_id and result["state"] == "RUNNING"
-    assert result["command_dispatched"] is None
+    assert result["action_id"] == action_id
+    assert result["error_code"] == "ACTION_ID_ALREADY_ADMITTED"
+    assert result["ok"] is False
+    assert result["existing_action"]["state"] == "RUNNING"
+    assert result["command_dispatched"] is False
+    assert result["existing_action"]["command_dispatched"] is None
+    assert gateway.calls == []
+
+
+@pytest.mark.asyncio
+async def test_navigation_retry_reports_a_completed_action_as_history(monkeypatch):
+    gateway = FakeGateway()
+    action_id = "action-limo-finished-navigation"
+    historical_receipt = {"action_id": action_id, "final_state": "COMPLETED"}
+
+    async def status(_):
+        return {
+            "ok": True,
+            "action_id": action_id,
+            "state": "FINISHED",
+            "body_id": "limo",
+            "capability_id": "limo.navigate_to_pose",
+            "execution_mode": "SHADOW",
+            "command_dispatched": True,
+            "receipt": historical_receipt,
+        }
+
+    monkeypatch.setattr(gateway, "action_status", status)
+    service = LimoMCPService(gateway=gateway, goal_validator=FakeGoalValidator())
+    response = await service.request_navigation(
+        x=7.0,
+        y=0.0,
+        yaw=0.0,
+        frame_id="map",
+        body_snapshot_hash="sha256:test-body-snapshot",
+        action_id=action_id,
+    )
+    assert response["ok"] is False
+    assert response["command_dispatched"] is False
+    assert response["existing_action"]["receipt"] == historical_receipt
+    assert response["existing_action"]["command_dispatched"] is True
     assert gateway.calls == []
 
 

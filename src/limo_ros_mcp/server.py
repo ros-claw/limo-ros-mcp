@@ -1437,10 +1437,12 @@ class LimoMCPService:
                 "This action ID already refers to a different daemon request.",
             )
         return {
-            "command_dispatched": None,
-            **prior,
-            "request_reconciled": True,
-            "message": "Status of the original navigation action assigned to this ID.",
+            **self._navigation_block(
+                "ACTION_ID_ALREADY_ADMITTED",
+                "An existing navigation action owns this ID. Its status is included below.",
+            ),
+            "action_id": action_id,
+            "existing_action": prior,
         }
 
     def validate_velocity(self, **kwargs: Any) -> dict[str, Any]:
