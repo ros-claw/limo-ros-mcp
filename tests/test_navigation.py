@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
+import pytest
 import yaml
 
 from limo_ros_mcp.navigation import NavigationGoalValidator, load_patrol_map_policy
@@ -134,6 +135,21 @@ def test_map_hash_mismatch_fails_closed(tmp_path: Path) -> None:
     )
 
     assert result["error_code"] == "LIMO_MAP_ARTIFACT_INVALID"
+
+
+@pytest.mark.parametrize("name", ["map.yaml", "map.pgm"])
+def test_map_change_invalidates_a_previously_verified_goal(tmp_path: Path, name: str) -> None:
+    validator = NavigationGoalValidator(load_patrol_map_policy(_policy_file(tmp_path)))
+    goal = {"x": 3.5, "y": 3.5, "yaw": 0.0, "route_policy_id": "test-route"}
+    assert validator.validate(**goal)["ok"]
+
+    path = tmp_path / name
+    original = path.read_bytes()
+    path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+    assert validator.validate(**goal)["error_code"] == "LIMO_MAP_ARTIFACT_INVALID"
+
+    path.write_bytes(original)
+    assert validator.validate(**goal)["ok"]
 
 
 def test_pgm_pixel_whitespace_is_not_consumed_as_header(tmp_path: Path) -> None:

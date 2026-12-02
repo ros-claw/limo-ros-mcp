@@ -214,14 +214,15 @@ def resolve_package_uri(uri: str) -> Path:
     raise FileNotFoundError(f"unable to resolve operator map URI {uri}")
 
 
-def _verify_file(path: Path, expected: str) -> None:
-    digest = f"sha256:{hashlib.sha256(path.read_bytes()).hexdigest()}"
+def _verified_file_bytes(path: Path, expected: str) -> bytes:
+    data = path.read_bytes()
+    digest = f"sha256:{hashlib.sha256(data).hexdigest()}"
     if digest != expected:
         raise ValueError(f"map artifact hash mismatch for {path}")
+    return data
 
 
-def _read_pgm(path: Path, expected_width: int, expected_height: int) -> bytes:
-    data = path.read_bytes()
+def _pgm_pixels(data: bytes, expected_width: int, expected_height: int) -> bytes:
     tokens: list[bytes] = []
     index = 0
     while len(tokens) < 4:
@@ -276,16 +277,13 @@ def _point_in_polygon(x: float, y: float, polygon: tuple[tuple[float, float], ..
 class NavigationGoalValidator:
     def __init__(self, policy: PatrolMapPolicy | None = None) -> None:
         self.policy = policy or load_patrol_map_policy()
-        self._pixels: bytes | None = None
 
     def _map_pixels(self) -> bytes:
-        if self._pixels is None:
-            yaml_path = resolve_package_uri(self.policy.map_yaml_uri)
-            image_path = resolve_package_uri(self.policy.map_image_uri)
-            _verify_file(yaml_path, self.policy.map_yaml_sha256)
-            _verify_file(image_path, self.policy.map_image_sha256)
-            self._pixels = _read_pgm(image_path, self.policy.width_cells, self.policy.height_cells)
-        return self._pixels
+        yaml_path = resolve_package_uri(self.policy.map_yaml_uri)
+        image_path = resolve_package_uri(self.policy.map_image_uri)
+        _verified_file_bytes(yaml_path, self.policy.map_yaml_sha256)
+        image = _verified_file_bytes(image_path, self.policy.map_image_sha256)
+        return _pgm_pixels(image, self.policy.width_cells, self.policy.height_cells)
 
     def validate(
         self,
