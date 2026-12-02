@@ -31,6 +31,11 @@ The default operator policy is `configs/patrol_lab.example.yaml`. It pins the
 
 Any missing map, hash mismatch, unsupported rotated origin, out-of-policy goal,
 occupied/unknown clearance region, or non-finite value fails closed.
+The validator also checks that the pinned ROS map YAML names the pinned image
+and uses the policy's origin, resolution, and thresholds with non-negated
+trinary occupancy. These checks cover the static artifacts used for validation.
+Verifying the map generation loaded by the running planner and localizer is a
+separate dispatch requirement.
 
 ## Dispatch boundary
 
