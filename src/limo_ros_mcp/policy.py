@@ -11,6 +11,8 @@ import yaml
 
 from limo_ros_mcp.evidence import sha256_document
 
+MAX_SNAPSHOT_TTL_SEC = 10.0
+
 
 @dataclass(frozen=True)
 class ReadinessPolicy:
@@ -91,7 +93,11 @@ def load_readiness_policy(path: str | Path | None = None) -> ReadinessPolicy:
 
     ttl = raw.get("snapshot_ttl_sec")
     skew = raw.get("max_observation_skew_sec")
-    if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or not 1.0 <= float(ttl) <= 10.0:
+    if (
+        isinstance(ttl, bool)
+        or not isinstance(ttl, (int, float))
+        or not 1.0 <= float(ttl) <= MAX_SNAPSHOT_TTL_SEC
+    ):
         raise ValueError("snapshot_ttl_sec must be within [1, 10]")
     if (
         isinstance(skew, bool)

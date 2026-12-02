@@ -30,7 +30,7 @@ from limo_ros_mcp.errors import (
     LIMO_TF_CHAIN_BROKEN,
 )
 from limo_ros_mcp.evidence import seal_snapshot, sha256_document, verify_snapshot
-from limo_ros_mcp.policy import ReadinessPolicy, load_readiness_policy
+from limo_ros_mcp.policy import MAX_SNAPSHOT_TTL_SEC, ReadinessPolicy, load_readiness_policy
 from limo_ros_mcp.schemas import ReadinessEvidenceV1
 
 _CHECK_ERROR_CODES = {
@@ -530,9 +530,12 @@ def evaluate_summaries(
 
 
 def validate_readiness_snapshot(
-    snapshot: Mapping[str, Any], *, now_wall: float | None = None
+    snapshot: Mapping[str, Any],
+    *,
+    now_wall: float | None = None,
+    same_process_monotonic: float | None = None,
 ) -> dict[str, Any]:
-    """Check schema, integrity, and expiry without treating client evidence as authorization."""
+    """Check sealed evidence, using elapsed time for references owned by this process."""
 
     if snapshot.get("schema_version") != "limo.readiness.v1" or not verify_snapshot(snapshot):
         return {
@@ -542,11 +545,32 @@ def validate_readiness_snapshot(
             "usable_for_real_execution": False,
         }
     expires = finite_number(snapshot.get("expires_wall_time"))
-    wall = time.time() if now_wall is None else float(now_wall)
-    if expires is None or wall > expires:
+    error = None
+    if same_process_monotonic is None:
+        wall = time.time() if now_wall is None else float(now_wall)
+        if expires is None or wall > expires:
+            error = LIMO_SNAPSHOT_EXPIRED
+    else:
+        created_wall = finite_number(snapshot.get("created_wall_time"))
+        created_monotonic = finite_number(snapshot.get("created_monotonic"))
+        now = finite_number(same_process_monotonic)
+        if (
+            created_wall is None
+            or created_monotonic is None
+            or now is None
+            or now < created_monotonic
+        ):
+            error = LIMO_CLOCK_UNVERIFIED
+        elif (
+            expires is None
+            or not 0 < expires - created_wall <= MAX_SNAPSHOT_TTL_SEC
+            or now - created_monotonic >= expires - created_wall
+        ):
+            error = LIMO_SNAPSHOT_EXPIRED
+    if error is not None:
         return {
             "ok": False,
-            "error_code": LIMO_SNAPSHOT_EXPIRED,
+            "error_code": error,
             "command_dispatched": False,
             "usable_for_real_execution": False,
         }
