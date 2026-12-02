@@ -413,8 +413,10 @@ class NavigationFreshness:
             self.source_error = "active %s timestamp is outside the current ROS clock" % source
             return False
         previous = self.sources.get(source)
-        if stamp <= 0 or now - stamp > self.max_ages[source] or (
-            previous is not None and stamp <= previous[0]
+        if (
+            stamp <= 0
+            or now - stamp > self.max_ages[source]
+            or (previous is not None and stamp <= previous[0])
         ):
             return False
         self.sources[source] = (stamp, elapsed)
@@ -444,7 +446,10 @@ class NavigationFreshness:
                 "active map transform", stamp, now, MAP_TRANSFORM_MAX_AGE_SEC
             )
             previous_transform = self.sources.get("map transform")
-            if previous_transform is not None and transform["source_time_sec"] < previous_transform[0]:
+            if (
+                previous_transform is not None
+                and transform["source_time_sec"] < previous_transform[0]
+            ):
                 raise RequestError("active map transform timestamp moved backwards")
             self._record("map transform", stamp, now, elapsed)
             for name, max_age in self.max_ages.items():
@@ -452,10 +457,14 @@ class NavigationFreshness:
                 if source is None:
                     raise RequestError("active %s is unavailable" % name)
                 if elapsed - source[1] >= max_age:
-                    raise RequestError("active %s did not advance within %.1f sec" % (name, max_age))
+                    raise RequestError(
+                        "active %s did not advance within %.1f sec" % (name, max_age)
+                    )
                 age = now - source[0]
                 if not 0 <= age <= max_age:
-                    raise RequestError("active %s ROS age is outside bounds (%.3f sec)" % (name, age))
+                    raise RequestError(
+                        "active %s ROS age is outside bounds (%.3f sec)" % (name, age)
+                    )
 
 
 def _final_map_transform(rospy, listener, dispatched_ros_sec):
@@ -543,7 +552,9 @@ def _ros_goal_id(server):
     return server.gh.comm_state_machine.action_goal.goal_id.id
 
 
-def _post_terminal_stopped_odometry(rospy, odometry_type, deadline, terminal_ros_sec, freshness=None):
+def _post_terminal_stopped_odometry(
+    rospy, odometry_type, deadline, terminal_ros_sec, freshness=None
+):
     last_source_sec = terminal_ros_sec
     previous_stopped = False
     while not rospy.is_shutdown():
@@ -840,8 +851,14 @@ def _run_ros(request):
         goal_id = _ros_goal_id(server)
         try:
             outcome = _wait_for_navigation_result(
-                rospy, server, request["navigation_timeout_sec"], watchdog, controller, gate,
-                freshness, listener,
+                rospy,
+                server,
+                request["navigation_timeout_sec"],
+                watchdog,
+                controller,
+                gate,
+                freshness,
+                listener,
             )
         finally:
             controller.stop()
@@ -982,14 +999,22 @@ def _run_ros(request):
         if stop_evidence is None and not goal_terminal:
             try:
                 stop_evidence = _cancel_goal_and_confirm_stop(
-                    rospy, server, Odometry, request["verification_timeout_sec"], freshness=freshness
+                    rospy,
+                    server,
+                    Odometry,
+                    request["verification_timeout_sec"],
+                    freshness=freshness,
                 )
             except Exception as stop_exc:
                 stop_evidence = {"cancel_error": str(stop_exc), "physical_stop_observed": False}
         raise NavigationError(str(exc), stop_evidence)
     finally:
         for subscriber in (
-            odom_subscriber, scan_subscriber, command_subscriber, amcl_subscriber, gate_subscriber
+            odom_subscriber,
+            scan_subscriber,
+            command_subscriber,
+            amcl_subscriber,
+            gate_subscriber,
         ):
             if subscriber is not None:
                 subscriber.unregister()

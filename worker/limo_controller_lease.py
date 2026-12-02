@@ -144,8 +144,9 @@ class ControllerLease:
             with os.fdopen(descriptor, "wb") as marker:
                 os.fchmod(marker.fileno(), 0o640)
                 marker.write(
-                    ("v1 %s %s %s %.9f\n" % (self.boot_id, goal_id, phase, checked_at))
-                    .encode("ascii")
+                    ("v1 %s %s %s %.9f\n" % (self.boot_id, goal_id, phase, checked_at)).encode(
+                        "ascii"
+                    )
                 )
             # The driver sees either complete snapshot. This is a tmpfs lease
             # and intentionally disappears on reboot.

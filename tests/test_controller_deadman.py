@@ -24,8 +24,18 @@ def gate_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
         pytest.skip("the controller fixture requires g++")
     binary = tmp_path_factory.mktemp("limo-gate") / "fixture"
     result = subprocess.run(
-        [compiler, "-std=c++11", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "controller"),
-         str(FIXTURE), "-o", str(binary)],
+        [
+            compiler,
+            "-std=c++11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-I",
+            str(ROOT / "controller"),
+            str(FIXTURE),
+            "-o",
+            str(binary),
+        ],
         capture_output=True,
         text=True,
     )
@@ -59,10 +69,19 @@ def controller(gate_binary: Path, tmp_path: Path):
             gate.stdin.close()
 
 
-def _lease(path: Path, *, epoch: str = "test-driver", phase: str = "run", token: str = "task",
-           issued: float | None = None, mode: int = 0o640) -> None:
+def _lease(
+    path: Path,
+    *,
+    epoch: str = "test-driver",
+    phase: str = "run",
+    token: str = "task",
+    issued: float | None = None,
+    mode: int = 0o640,
+) -> None:
     staged = path.with_suffix(".temp")
-    staged.write_text(f"v1 {epoch} {token} {phase} {issued if issued is not None else time.monotonic()}\n")
+    staged.write_text(
+        f"v1 {epoch} {token} {phase} {issued if issued is not None else time.monotonic()}\n"
+    )
     staged.chmod(mode)
     staged.replace(path)
 

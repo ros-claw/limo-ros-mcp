@@ -971,15 +971,20 @@ def test_active_tf_loss_blocks_next_controller_lease(monkeypatch) -> None:
 
 @pytest.mark.parametrize(
     ("ros_after", "local_after", "reason"),
-    [(19.5, 100.1, "moved backwards"), (20.0, 101.0, "stopped advancing"),
-     (25.0, 100.1, "jumped forwards")],
+    [
+        (19.5, 100.1, "moved backwards"),
+        (20.0, 101.0, "stopped advancing"),
+        (25.0, 100.1, "jumped forwards"),
+    ],
 )
 def test_active_navigation_invalidates_the_clock_epoch(monkeypatch, ros_after, local_after, reason):
     clock = {"ros": 20.0, "local": 100.0}
     monkeypatch.setattr(NAVIGATION, "_wall_now", lambda: clock["local"])
-    rospy = SimpleNamespace(Time=SimpleNamespace(
-        now=lambda: SimpleNamespace(to_sec=lambda: clock["ros"]),
-    ))
+    rospy = SimpleNamespace(
+        Time=SimpleNamespace(
+            now=lambda: SimpleNamespace(to_sec=lambda: clock["ros"]),
+        )
+    )
     freshness = NAVIGATION.NavigationFreshness(rospy)
     clock.update(ros=ros_after, local=local_after)
     with pytest.raises(NAVIGATION.RequestError, match=reason):
@@ -995,9 +1000,11 @@ def test_active_navigation_invalidates_the_clock_epoch(monkeypatch, ros_after, l
 def test_replayed_sources_do_not_extend_active_navigation(monkeypatch, stale_source, expiry):
     clock = {"ros": 20.0, "local": 100.0}
     monkeypatch.setattr(NAVIGATION, "_wall_now", lambda: clock["local"])
-    rospy = SimpleNamespace(Time=SimpleNamespace(
-        now=lambda: SimpleNamespace(to_sec=lambda: clock["ros"]),
-    ))
+    rospy = SimpleNamespace(
+        Time=SimpleNamespace(
+            now=lambda: SimpleNamespace(to_sec=lambda: clock["ros"]),
+        )
+    )
 
     def stamp(value):
         return SimpleNamespace(to_sec=lambda: value)
@@ -1011,7 +1018,11 @@ def test_replayed_sources_do_not_extend_active_navigation(monkeypatch, stale_sou
     for step in range(1, int(expiry * 4) + 1):
         clock.update(ros=20.0 + step / 8, local=100.0 + step / 4)
         for source in ("odometry", "scan"):
-            message = sample(19.8 if step % 2 else 19.9) if source == stale_source else sample(clock["ros"] - 0.02)
+            message = (
+                sample(19.8 if step % 2 else 19.9)
+                if source == stale_source
+                else sample(clock["ros"] - 0.02)
+            )
             accepted = freshness.observe(source, message)
             assert accepted == (source != stale_source)
         if clock["local"] < 100.0 + expiry:
@@ -1024,9 +1035,11 @@ def test_replayed_sources_do_not_extend_active_navigation(monkeypatch, stale_sou
 def test_future_observation_invalidates_active_navigation(monkeypatch):
     monkeypatch.setattr(NAVIGATION, "_wall_now", lambda: 100.0)
     clock = {"ros": 20.0}
-    rospy = SimpleNamespace(Time=SimpleNamespace(
-        now=lambda: SimpleNamespace(to_sec=lambda: clock["ros"]),
-    ))
+    rospy = SimpleNamespace(
+        Time=SimpleNamespace(
+            now=lambda: SimpleNamespace(to_sec=lambda: clock["ros"]),
+        )
+    )
     freshness = NAVIGATION.NavigationFreshness(rospy)
     future = SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace(to_sec=lambda: 20.1)))
     assert not freshness.observe("scan", future)

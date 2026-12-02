@@ -117,12 +117,16 @@ def run_case(planner, legacy, gate, previous_boot, fault):
     os.symlink(path, link)
     chassis = FakeChassis(descriptor)
     driver = launch(
-        "roslaunch", "/ws/src/limo_base/launch/limo_base.launch",
-        "command_watchdog_enabled:=true", "navigation_lease_required:=true",
-        "pub_odom_tf:=false", "port_name:=" + os.path.relpath(link, "/dev"),
+        "roslaunch",
+        "/ws/src/limo_base/launch/limo_base.launch",
+        "command_watchdog_enabled:=true",
+        "navigation_lease_required:=true",
+        "pub_odom_tf:=false",
+        "port_name:=" + os.path.relpath(link, "/dev"),
     )
     daemon = None
     try:
+
         def heartbeat():
             fake_chassis_state(descriptor)
             current = gate.available_epoch()
@@ -146,7 +150,12 @@ def run_case(planner, legacy, gate, previous_boot, fault):
             time.sleep(0.01)
 
         daemon = launch(
-            sys.executable, "-c", DAEMON_FIXTURE, LEASE_WRITER, LEASE_PATH, boot,
+            sys.executable,
+            "-c",
+            DAEMON_FIXTURE,
+            LEASE_WRITER,
+            LEASE_PATH,
+            boot,
             stdout=subprocess.PIPE,
         )
         worker_pid = int(daemon[0].stdout.readline())
@@ -163,13 +172,17 @@ def run_case(planner, legacy, gate, previous_boot, fault):
             assert all(not any(frame) for frame in publish_and_read()), "motion resumed"
             time.sleep(0.01)
         assert gate.available_epoch() is None  # latched
-        print(json.dumps({
-            "signal": fault,
-            "ms_to_zero_serial_frame": round(stopped_after * 1000, 1),
-            "planner_continued": True,
-            "legacy_subscribers": legacy.get_num_connections(),
-            "physical_stop_observed": False,
-        }))
+        print(
+            json.dumps(
+                {
+                    "signal": fault,
+                    "ms_to_zero_serial_frame": round(stopped_after * 1000, 1),
+                    "planner_continued": True,
+                    "legacy_subscribers": legacy.get_num_connections(),
+                    "physical_stop_observed": False,
+                }
+            )
+        )
         return boot
     except Exception:
         driver[1].seek(0)
