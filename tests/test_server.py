@@ -229,7 +229,8 @@ async def test_server_exposes_no_raw_ros_publish_tool() -> None:
     assert schemas["limo_get_readiness"]["properties"]["timeout_sec"]["default"] == 10.0
     navigation_properties = schemas["limo_request_navigation"]["properties"]
     assert navigation_properties["wait_timeout_sec"]["default"] == 2.0
-    assert "readiness_snapshot_hash" in schemas["limo_request_navigation"]["required"]
+    assert "readiness_snapshot_hash" in navigation_properties
+    assert "readiness_snapshot_hash" not in schemas["limo_request_navigation"]["required"]
     assert "body_snapshot_hash" in schemas["limo_request_navigation"]["required"]
     assert {
         "localization_ready",
@@ -847,6 +848,9 @@ class FakeGateway:
             "command_dispatched": False,
         }
 
+    async def action_status(self, action_id: str) -> dict[str, Any]:
+        raise FakeNavigationStatusError("ACTION_NOT_FOUND")
+
     async def request_initial_pose(self, **kwargs: Any) -> dict[str, Any]:
         return await self.request_navigation(**kwargs)
 
@@ -886,6 +890,12 @@ class FakeGateway:
         }
 
 
+class FakeNavigationStatusError(RuntimeError):
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
 class FakeGoalValidator:
     def validate(self, **kwargs: Any) -> dict[str, Any]:
         return {
@@ -913,9 +923,10 @@ def _service_with_readiness(
     *,
     state: str = "READY",
     body_hash: str = "sha256:test-body-snapshot",
-    expires_in: float = 60.0,
+    expires_in: float = 10.0,
 ) -> tuple[LimoMCPService, str]:
     service = LimoMCPService(gateway=gateway, goal_validator=FakeGoalValidator())
+    wall = time.time()
     readiness = seal_snapshot(
         {
             "schema_version": "limo.readiness.v1",
@@ -923,7 +934,9 @@ def _service_with_readiness(
             "ready": state != "BLOCKED",
             "blockers": ["test-blocker"] if state == "BLOCKED" else [],
             "body_snapshot_hash": body_hash,
-            "expires_wall_time": time.time() + expires_in,
+            "created_wall_time": wall,
+            "created_monotonic": time.monotonic(),
+            "expires_wall_time": wall + expires_in,
             "expires_at": "test",
             "command_dispatched": False,
             "usable_for_real_execution": False,
@@ -1225,7 +1238,7 @@ async def test_real_navigation_uses_elicitation_and_hides_permit_input() -> None
         convert_result=False,
     )
 
-    assert result["state"] == "QUEUED"
+    assert result.get("state") == "QUEUED", result
     assert result["interaction"]["decision"] == "CONFIRMED"
     assert "permit" not in str(result).lower()
     assert context.messages and "mobile base will move" in context.messages[0]
@@ -1404,3 +1417,200 @@ async def test_request_navigation_rejects_expired_and_tampered_readiness() -> No
     assert expired["error_code"] == "LIMO_SNAPSHOT_EXPIRED"
     assert tampered["error_code"] == "LIMO_SNAPSHOT_HASH_MISMATCH"
     assert gateway.calls == []
+
+
+def test_readiness_cache_expires_even_when_wall_clock_moves_backward(monkeypatch):
+    wall, monotonic = [100.0], [500.0]
+    monkeypatch.setattr(time, "time", lambda: wall[0])
+    monkeypatch.setattr(time, "monotonic", lambda: monotonic[0])
+    service, snapshot_hash = _service_with_readiness(FakeGateway())
+    wall[0], monotonic[0] = 95.0, 511.0
+    result = service._validate_readiness_reference(snapshot_hash, "sha256:test-body-snapshot")
+    assert result["error_code"] == "LIMO_SNAPSHOT_EXPIRED"
+
+
+def test_same_process_readiness_does_not_expire_early_when_wall_clock_moves_forward(monkeypatch):
+    wall, monotonic = [100.0], [500.0]
+    monkeypatch.setattr(time, "time", lambda: wall[0])
+    monkeypatch.setattr(time, "monotonic", lambda: monotonic[0])
+    service, snapshot_hash = _service_with_readiness(FakeGateway())
+    wall[0], monotonic[0] = 125.0, 501.0
+    assert service._validate_readiness_reference(snapshot_hash, "sha256:test-body-snapshot")["ok"]
+
+
+def test_readiness_rejects_eviction_restart_and_transport_generation_change(monkeypatch):
+    service, old_hash = _service_with_readiness(FakeGateway())
+    body_hash = "sha256:test-body-snapshot"
+    previous = dict(service._readiness_snapshots[old_hash])
+    restarted = LimoMCPService(gateway=FakeGateway(), goal_validator=FakeGoalValidator())
+    assert restarted._validate_readiness_reference(old_hash, body_hash)["error_code"] == (
+        "LIMO_READINESS_SNAPSHOT_UNKNOWN"
+    )
+
+    for index in range(32):
+        current = seal_snapshot({**previous, "fixture_index": index})
+        service._remember_readiness(current)
+    assert service._validate_readiness_reference(old_hash, body_hash)["error_code"] == (
+        "LIMO_READINESS_SNAPSHOT_UNKNOWN"
+    )
+    bound = seal_snapshot(
+        {
+            **previous,
+            "transport_binding": {"transport": "rosbridge", "endpoint": "fixture", "generation": 1},
+        }
+    )
+    service._remember_readiness(bound)
+    monkeypatch.setattr(service._observation_hub, "generation", lambda *_: 2)
+    assert service._validate_readiness_reference(bound["snapshot_hash"], body_hash)[
+        "error_code"
+    ] == ("LIMO_TRANSPORT_GENERATION_CHANGED")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["SHADOW", "REAL"])
+async def test_navigation_retry_recovers_existing_action_before_refresh_or_confirmation(
+    monkeypatch, mode
+):
+    gateway = FakeGateway()
+    body_hash = "sha256:test-body-snapshot"
+    action_id = "action-limo-existing-navigation"
+
+    async def status(requested):
+        assert requested == action_id
+        return {
+            "ok": True,
+            "action_id": action_id,
+            "state": "RUNNING",
+            "body_id": "limo",
+            "capability_id": "limo.navigate_to_pose",
+            "execution_mode": mode,
+            "command_dispatched": None,
+        }
+
+    monkeypatch.setattr(gateway, "action_status", status)
+    service = LimoMCPService(gateway=gateway, goal_validator=FakeGoalValidator())
+    monkeypatch.setattr(
+        service, "patrol_readiness", lambda **_: pytest.fail("unexpected preflight")
+    )
+    server = build_mcp_server(service)
+    result = await server._tool_manager.call_tool(
+        "limo_request_navigation",
+        {
+            "x": 1.0,
+            "y": 0.0,
+            "yaw": 0.0,
+            "body_snapshot_hash": body_hash,
+            "execution_mode": mode,
+            "action_id": action_id,
+        },
+        context=FakeElicitationContext(accepted=True),
+        convert_result=False,
+    )
+    assert result["action_id"] == action_id
+    assert result["error_code"] == "ACTION_ID_ALREADY_ADMITTED"
+    assert result["ok"] is False
+    assert result["existing_action"]["state"] == "RUNNING"
+    assert result["command_dispatched"] is False
+    assert result["existing_action"]["command_dispatched"] is None
+    assert gateway.calls == []
+
+
+@pytest.mark.asyncio
+async def test_navigation_retry_reports_a_completed_action_as_history(monkeypatch):
+    gateway = FakeGateway()
+    action_id = "action-limo-finished-navigation"
+    historical_receipt = {"action_id": action_id, "final_state": "COMPLETED"}
+
+    async def status(_):
+        return {
+            "ok": True,
+            "action_id": action_id,
+            "state": "FINISHED",
+            "body_id": "limo",
+            "capability_id": "limo.navigate_to_pose",
+            "execution_mode": "SHADOW",
+            "command_dispatched": True,
+            "receipt": historical_receipt,
+        }
+
+    monkeypatch.setattr(gateway, "action_status", status)
+    service = LimoMCPService(gateway=gateway, goal_validator=FakeGoalValidator())
+    response = await service.request_navigation(
+        x=7.0,
+        y=0.0,
+        yaw=0.0,
+        frame_id="map",
+        body_snapshot_hash="sha256:test-body-snapshot",
+        action_id=action_id,
+    )
+    assert response["ok"] is False
+    assert response["command_dispatched"] is False
+    assert response["existing_action"]["receipt"] == historical_receipt
+    assert response["existing_action"]["command_dispatched"] is True
+    assert gateway.calls == []
+
+
+@pytest.mark.asyncio
+async def test_navigation_retry_does_not_submit_when_a_prior_result_is_unavailable(monkeypatch):
+    gateway = FakeGateway()
+
+    async def status(_):
+        raise FakeNavigationStatusError("ROSCLAWD_UNAVAILABLE")
+
+    monkeypatch.setattr(gateway, "action_status", status)
+    service = LimoMCPService(gateway=gateway, goal_validator=FakeGoalValidator())
+    monkeypatch.setattr(
+        service, "patrol_readiness", lambda **_: pytest.fail("unexpected preflight")
+    )
+    response = await service.request_navigation(
+        x=1.0,
+        y=0.0,
+        yaw=0.0,
+        frame_id="map",
+        body_snapshot_hash="sha256:test-body-snapshot",
+        action_id="action-limo-unknown",
+    )
+    assert response["error_code"] == "ROSCLAWD_UNAVAILABLE"
+    assert response["command_dispatched"] is None
+    assert gateway.calls == []
+
+
+@pytest.mark.asyncio
+async def test_real_navigation_collects_readiness_internally_before_confirmation(monkeypatch):
+    gateway = FakeGateway()
+    service = LimoMCPService(gateway=gateway, goal_validator=FakeGoalValidator())
+    body_hash = "sha256:test-body-snapshot"
+    collected = []
+
+    def collect(*, body_snapshot_hash):
+        assert body_snapshot_hash == body_hash
+        assert gateway.calls == []
+        wall = time.time()
+        readiness = seal_snapshot(
+            {
+                "schema_version": "limo.readiness.v1",
+                "ready": True,
+                "blockers": [],
+                "body_snapshot_hash": body_snapshot_hash,
+                "created_wall_time": wall,
+                "created_monotonic": time.monotonic(),
+                "expires_wall_time": wall + 10.0,
+            }
+        )
+        service._remember_readiness(readiness)
+        collected.append(readiness["snapshot_hash"])
+        return {"ok": True, "readiness": readiness}
+
+    monkeypatch.setattr(service, "patrol_readiness", collect)
+    server = build_mcp_server(service)
+    result = await server._tool_manager.call_tool(
+        "limo_request_navigation",
+        {"x": 1.0, "y": 0.0, "yaw": 0.0, "body_snapshot_hash": body_hash, "execution_mode": "REAL"},
+        context=FakeElicitationContext(accepted=True),
+        convert_result=False,
+    )
+
+    assert result.get("state") == "QUEUED", result
+    assert len(collected) == 1
+    assert [call["operation"] for call in gateway.calls] == ["prepare", "confirm"]
+    assert gateway.calls[0]["arguments"]["readiness_snapshot_hash"] == collected[0]

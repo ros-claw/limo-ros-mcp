@@ -100,6 +100,7 @@ def test_navigation_reference_rejects_reconnected_transport(monkeypatch: Any) ->
     monkeypatch.setattr(service, "_client", client)
     endpoint = "ws://127.0.0.1:9090"
     service._observation_hub.client("roscli", endpoint, 1.0)
+    wall = time.time()
     readiness = seal_snapshot(
         {
             "schema_version": "limo.readiness.v1",
@@ -107,7 +108,9 @@ def test_navigation_reference_rejects_reconnected_transport(monkeypatch: Any) ->
             "ready": True,
             "blockers": [],
             "body_snapshot_hash": "sha256:body",
-            "expires_wall_time": time.time() + 60.0,
+            "created_wall_time": wall,
+            "created_monotonic": time.monotonic(),
+            "expires_wall_time": wall + 10.0,
             "transport_binding": {
                 "endpoint": endpoint,
                 "transport": "roscli",

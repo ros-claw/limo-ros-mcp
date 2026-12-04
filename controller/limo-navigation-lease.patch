@@ -1,0 +1,103 @@
+diff --git a/limo_base/include/limo_command_watchdog.h b/limo_base/include/limo_command_watchdog.h
+index a7d1350..32deae3 100644
+--- a/limo_base/include/limo_command_watchdog.h
++++ b/limo_base/include/limo_command_watchdog.h
+@@ -111,0 +112,2 @@ class LimoCommandWatchdog {
++  void ownership_lost() { latch("navigation ownership expired"); }
++
+diff --git a/limo_base/include/limo_driver.h b/limo_base/include/limo_driver.h
+index 23a409c..005c2e2 100644
+--- a/limo_base/include/limo_driver.h
++++ b/limo_base/include/limo_driver.h
+@@ -48,0 +49 @@
++#include "limo_navigation_gate.h"
+@@ -74,0 +76,2 @@ private:
++    void applyTwist(const geometry_msgs::TwistConstPtr& msg, const std::string& caller);
++    bool navigationCommandAllowed();
+@@ -98,0 +102,2 @@ private:
++    std::unique_ptr<LimoNavigationGate> navigation_gate_;
++    ros::Publisher navigation_gate_status_publisher_;
+diff --git a/limo_base/launch/limo_base.launch b/limo_base/launch/limo_base.launch
+index 880ea54..f6d7386 100644
+--- a/limo_base/launch/limo_base.launch
++++ b/limo_base/launch/limo_base.launch
+@@ -10,0 +11 @@
++    <arg name="navigation_lease_required" default="false" />
+@@ -16,0 +18 @@
++        <param name="navigation_lease_required" value="$(arg navigation_lease_required)" />
+diff --git a/limo_base/src/limo_driver.cpp b/limo_base/src/limo_driver.cpp
+index e68d11b..d99217a 100644
+--- a/limo_base/src/limo_driver.cpp
++++ b/limo_base/src/limo_driver.cpp
+@@ -33,0 +34 @@
++#include <pwd.h>
+@@ -51,0 +53,2 @@ LimoDriver::LimoDriver()  {
++    bool navigation_lease_required = false;
++    private_nh.param<bool>("navigation_lease_required", navigation_lease_required, false);
+@@ -56,0 +60,3 @@ LimoDriver::LimoDriver()  {
++    if (navigation_lease_required && !command_watchdog_enabled) {
++        throw std::runtime_error("navigation lease requires the driver command watchdog");
++    }
+@@ -65,0 +72,10 @@ LimoDriver::LimoDriver()  {
++    if (navigation_lease_required) {
++        const auto* owner = getpwnam("rosclaw-hw");
++        if (!owner || owner->pw_uid == 0 || use_mcnamu_) {
++            throw std::runtime_error("navigation lease requires rosclaw-hw and differential mode");
++        }
++        navigation_gate_.reset(new LimoNavigationGate("/run/rosclaw/limo-navigation.lease",
++            owner->pw_uid, command_watchdog_boot_id_));
++        navigation_gate_status_publisher_ = nh.advertise<std_msgs::String>(
++            "/rosclaw_limo/navigation_gate", 1, false);
++    }
+@@ -74 +90,2 @@ LimoDriver::LimoDriver()  {
+-    motion_cmd_sub_ = nh.subscribe("/cmd_vel", command_watchdog_enabled ? 1 : 5,
++    const char* motion_topic = navigation_gate_ ? "/rosclaw_limo/navigation_cmd_vel" : "/cmd_vel";
++    motion_cmd_sub_ = nh.subscribe(motion_topic, command_watchdog_enabled ? 1 : 5,
+@@ -386 +402,0 @@ void LimoDriver::twistCmdCallback(const ros::MessageEvent<geometry_msgs::Twist c
+-    const geometry_msgs::TwistConstPtr msg = event.getMessage();
+@@ -387,0 +404,26 @@ void LimoDriver::twistCmdCallback(const ros::MessageEvent<geometry_msgs::Twist c
++    const std::string caller = event.getPublisherName();
++    if (navigation_gate_ && (caller != "/move_base" || !navigationCommandAllowed())) {
++        return;
++    }
++    applyTwist(event.getMessage(), caller);
++}
++
++bool LimoDriver::navigationCommandAllowed() {
++    switch (navigation_gate_->check()) {
++        case LimoNavigationGate::Decision::allow:
++            return motion_mode_.load() == MODE_FOUR_DIFF &&
++                commandWatchdogModeFresh(monotonicSeconds());
++        case LimoNavigationGate::Decision::prime:
++        case LimoNavigationGate::Decision::release:
++            applyTwist(geometry_msgs::TwistConstPtr(new geometry_msgs::Twist), "/move_base");
++            return false;
++        case LimoNavigationGate::Decision::lost:
++            command_watchdog_->ownership_lost();
++            return false;
++        case LimoNavigationGate::Decision::wait:
++            return false;
++    }
++    return false;
++}
++
++void LimoDriver::applyTwist(const geometry_msgs::TwistConstPtr& msg, const std::string& caller) {
+@@ -391 +432,0 @@ void LimoDriver::twistCmdCallback(const ros::MessageEvent<geometry_msgs::Twist c
+-    const std::string caller = event.getPublisherName();
+@@ -470,0 +512 @@ void LimoDriver::commandWatchdogCallback(const ros::SteadyTimerEvent& event) {
++        if (navigation_gate_) navigationCommandAllowed();
+@@ -504,0 +547,6 @@ void LimoDriver::publishCommandWatchdogStatus(double now) {
++    if (navigation_gate_) {
++        status.data = "v1 " + command_watchdog_boot_id_ + " " +
++            std::to_string(static_cast<unsigned int>(mode)) + " " +
++            (command_watchdog_->is_latched() ? "1" : "0") + " " + std::to_string(now);
++        navigation_gate_status_publisher_.publish(status);
++    }
+diff --git a/limo_bringup/launch/limo_navigation_diff.launch b/limo_bringup/launch/limo_navigation_diff.launch
+index 5a7160b..dde6c46 100644
+--- a/limo_bringup/launch/limo_navigation_diff.launch
++++ b/limo_bringup/launch/limo_navigation_diff.launch
+@@ -2,0 +3 @@
++    <arg name="navigation_lease_required" default="false" />
+@@ -18,0 +20 @@
++        <remap if="$(arg navigation_lease_required)" from="/cmd_vel" to="/rosclaw_limo/navigation_cmd_vel" />

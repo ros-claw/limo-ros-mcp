@@ -214,14 +214,65 @@ def resolve_package_uri(uri: str) -> Path:
     raise FileNotFoundError(f"unable to resolve operator map URI {uri}")
 
 
-def _verify_file(path: Path, expected: str) -> None:
-    digest = f"sha256:{hashlib.sha256(path.read_bytes()).hexdigest()}"
+def _verified_file_bytes(path: Path, expected: str) -> bytes:
+    data = path.read_bytes()
+    digest = f"sha256:{hashlib.sha256(data).hexdigest()}"
     if digest != expected:
         raise ValueError(f"map artifact hash mismatch for {path}")
+    return data
 
 
-def _read_pgm(path: Path, expected_width: int, expected_height: int) -> bytes:
-    data = path.read_bytes()
+def _verify_ros_map_yaml(
+    data: bytes, yaml_path: Path, image_path: Path, policy: PatrolMapPolicy
+) -> None:
+    try:
+        root = yaml.compose(data, Loader=yaml.SafeLoader)
+    except yaml.YAMLError as exc:
+        raise ValueError("invalid ROS map YAML") from exc
+    if not isinstance(root, yaml.MappingNode):
+        raise ValueError("ROS map YAML must be an object")
+    fields: dict[str, yaml.Node] = {}
+    for key, node in root.value:
+        if not isinstance(key, yaml.ScalarNode) or key.tag != "tag:yaml.org,2002:str":
+            raise ValueError("ROS map YAML keys must be strings")
+        if key.value in fields:
+            raise ValueError(f"duplicate ROS map YAML field {key.value}")
+        fields[key.value] = node
+
+    def scalar(node: yaml.Node | None, name: str) -> str:
+        value = node.value if isinstance(node, yaml.ScalarNode) else None
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"ROS map YAML field {name} must be a scalar")
+        return value
+
+    def match_number(node: yaml.Node | None, name: str, expected: float) -> None:
+        # Use the decimal scalar sent to map_server, without PyYAML's
+        # implicit octal, sexagesimal or Boolean number conversions.
+        value = scalar(node, name)
+        decimal = r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
+        if re.fullmatch(decimal, value) is None or float(value) != expected:
+            raise ValueError(f"ROS map YAML {name} does not match patrol policy")
+
+    image = scalar(fields.get("image"), "image")
+    if not (yaml_path.parent / image).samefile(image_path):
+        raise ValueError("ROS map YAML refers to a different map image")
+    if scalar(fields.get("negate"), "negate") != "0" or (
+        "mode" in fields and scalar(fields["mode"], "mode") != "trinary"
+    ):
+        raise ValueError("patrol policy requires a non-negated trinary ROS map")
+    match_number(fields.get("resolution"), "resolution", policy.resolution_m)
+    match_number(fields.get("occupied_thresh"), "occupied_thresh", policy.occupied_threshold)
+    match_number(fields.get("free_thresh"), "free_thresh", policy.free_threshold)
+    origin = fields.get("origin")
+    if not isinstance(origin, yaml.SequenceNode) or len(origin.value) != 3:
+        raise ValueError("ROS map YAML origin must be [x, y, yaw]")
+    for axis, node, expected in zip(
+        ("x", "y", "yaw"), origin.value, (policy.origin_x, policy.origin_y, 0.0), strict=True
+    ):
+        match_number(node, f"origin.{axis}", expected)
+
+
+def _pgm_pixels(data: bytes, expected_width: int, expected_height: int) -> bytes:
     tokens: list[bytes] = []
     index = 0
     while len(tokens) < 4:
@@ -276,16 +327,14 @@ def _point_in_polygon(x: float, y: float, polygon: tuple[tuple[float, float], ..
 class NavigationGoalValidator:
     def __init__(self, policy: PatrolMapPolicy | None = None) -> None:
         self.policy = policy or load_patrol_map_policy()
-        self._pixels: bytes | None = None
 
     def _map_pixels(self) -> bytes:
-        if self._pixels is None:
-            yaml_path = resolve_package_uri(self.policy.map_yaml_uri)
-            image_path = resolve_package_uri(self.policy.map_image_uri)
-            _verify_file(yaml_path, self.policy.map_yaml_sha256)
-            _verify_file(image_path, self.policy.map_image_sha256)
-            self._pixels = _read_pgm(image_path, self.policy.width_cells, self.policy.height_cells)
-        return self._pixels
+        yaml_path = resolve_package_uri(self.policy.map_yaml_uri)
+        image_path = resolve_package_uri(self.policy.map_image_uri)
+        metadata = _verified_file_bytes(yaml_path, self.policy.map_yaml_sha256)
+        _verify_ros_map_yaml(metadata, yaml_path, image_path, self.policy)
+        image = _verified_file_bytes(image_path, self.policy.map_image_sha256)
+        return _pgm_pixels(image, self.policy.width_cells, self.policy.height_cells)
 
     def validate(
         self,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
+import pytest
 import yaml
 
 from limo_ros_mcp.navigation import NavigationGoalValidator, load_patrol_map_policy
@@ -22,7 +23,10 @@ def test_live_policy_default_matches_limo_trajectory_planner() -> None:
 
 
 def _policy_file(tmp_path: Path, *, no_go: list[list[list[float]]] | None = None) -> Path:
-    map_yaml = b"image: map.pgm\nresolution: 1.0\norigin: [0, 0, 0]\n"
+    map_yaml = (
+        b"image: map.pgm\nresolution: 1.0\norigin: [0, 0, 0]\n"
+        b"negate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.196\n"
+    )
     pixels = bytes([254] * 49)
     image = b"P5\n7 7\n255\n" + pixels
     map_yaml_path = tmp_path / "map.yaml"
@@ -134,6 +138,71 @@ def test_map_hash_mismatch_fails_closed(tmp_path: Path) -> None:
     )
 
     assert result["error_code"] == "LIMO_MAP_ARTIFACT_INVALID"
+
+
+@pytest.mark.parametrize(
+    ("field", "replacement"),
+    [
+        ("image", "other.pgm"),
+        ("resolution", 0.5),
+        ("origin", [1.0, 0.0, 0.0]),
+        ("origin", [0.0, 0.0, 0.1]),
+        ("negate", 1),
+        ("mode", "scale"),
+        ("occupied_thresh", 0.9),
+        ("free_thresh", 0.1),
+    ],
+)
+def test_hash_valid_ros_yaml_must_match_route_artifacts(
+    tmp_path: Path, field: str, replacement: object
+) -> None:
+    policy_path = _policy_file(tmp_path)
+    yaml_path = tmp_path / "map.yaml"
+    map_yaml = yaml.safe_load(yaml_path.read_bytes())
+    map_yaml[field] = replacement
+    (tmp_path / "other.pgm").write_bytes(b"P5\n7 7\n255\n" + bytes([0] * 49))
+    yaml_bytes = yaml.safe_dump(map_yaml).encode()
+    yaml_path.write_bytes(yaml_bytes)
+    policy = yaml.safe_load(policy_path.read_bytes())
+    policy["map_yaml_sha256"] = _digest(yaml_bytes)
+    policy_path.write_text(yaml.safe_dump(policy), encoding="utf-8")
+
+    result = NavigationGoalValidator(load_patrol_map_policy(policy_path)).validate(
+        x=3.5, y=3.5, yaw=0.0, route_policy_id="test-route"
+    )
+
+    assert result.get("error_code") == "LIMO_MAP_ARTIFACT_INVALID"
+
+
+def test_hash_valid_ros_yaml_rejects_duplicate_image_keys(tmp_path: Path) -> None:
+    policy_path = _policy_file(tmp_path)
+    yaml_path = tmp_path / "map.yaml"
+    yaml_bytes = b"image: other.pgm\n" + yaml_path.read_bytes()
+    yaml_path.write_bytes(yaml_bytes)
+    policy = yaml.safe_load(policy_path.read_bytes())
+    policy["map_yaml_sha256"] = _digest(yaml_bytes)
+    policy_path.write_text(yaml.safe_dump(policy), encoding="utf-8")
+
+    result = NavigationGoalValidator(load_patrol_map_policy(policy_path)).validate(
+        x=3.5, y=3.5, yaw=0.0, route_policy_id="test-route"
+    )
+
+    assert result.get("error_code") == "LIMO_MAP_ARTIFACT_INVALID"
+
+
+@pytest.mark.parametrize("name", ["map.yaml", "map.pgm"])
+def test_map_change_invalidates_a_previously_verified_goal(tmp_path: Path, name: str) -> None:
+    validator = NavigationGoalValidator(load_patrol_map_policy(_policy_file(tmp_path)))
+    goal = {"x": 3.5, "y": 3.5, "yaw": 0.0, "route_policy_id": "test-route"}
+    assert validator.validate(**goal)["ok"]
+
+    path = tmp_path / name
+    original = path.read_bytes()
+    path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+    assert validator.validate(**goal)["error_code"] == "LIMO_MAP_ARTIFACT_INVALID"
+
+    path.write_bytes(original)
+    assert validator.validate(**goal)["ok"]
 
 
 def test_pgm_pixel_whitespace_is_not_consumed_as_header(tmp_path: Path) -> None:

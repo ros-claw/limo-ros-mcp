@@ -6,12 +6,13 @@ import importlib.util
 import json
 import math
 import os
+import stat
 import struct
 import subprocess
 import sys
 from io import StringIO
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -432,8 +433,9 @@ def test_navigation_worker_waits_for_post_dispatch_amcl(monkeypatch) -> None:
             state["received_wall_time"] = 10.1
 
     clock = iter([10.0, 10.0, 10.2])
-    monkeypatch.setattr(NAVIGATION.time, "time", lambda: next(clock))
     rospy = FakeRospy()
+    monkeypatch.setattr(NAVIGATION, "_wall_now", lambda: next(clock))
+    monkeypatch.setattr(NAVIGATION.time, "sleep", rospy.sleep)
 
     observed = NAVIGATION._wait_for_post_dispatch_amcl(rospy, state, 10.0, 100.0, 1.0)
 
@@ -451,12 +453,9 @@ def test_navigation_worker_returns_none_when_post_dispatch_amcl_is_event_silent(
         def is_shutdown() -> bool:
             return False
 
-        @staticmethod
-        def sleep(_duration: float) -> None:
-            pass
-
     clock = iter([10.0, 10.0, 10.2])
-    monkeypatch.setattr(NAVIGATION.time, "time", lambda: next(clock))
+    monkeypatch.setattr(NAVIGATION, "_wall_now", lambda: next(clock))
+    monkeypatch.setattr(NAVIGATION.time, "sleep", lambda _: None)
 
     observed = NAVIGATION._wait_for_post_dispatch_amcl(FakeRospy(), state, 10.0, 100.0, 0.1)
 
@@ -601,6 +600,20 @@ def test_navigation_watchdog_accepts_observed_odometry_motion() -> None:
     assert not watchdog.commanded_without_motion(observed_at=20.0)
 
 
+def test_navigation_motion_watchdog_uses_elapsed_time_when_utc_steps(monkeypatch) -> None:
+    clock = {"utc": 1_000.0, "elapsed": 10.0}
+    monkeypatch.setattr(NAVIGATION.time, "time", lambda: clock["utc"])
+    monkeypatch.setattr(NAVIGATION, "_wall_now", lambda: clock["elapsed"])
+    before = {"frame_id": "odom", "x": 0.0, "y": 0.0, "yaw": 0.0}
+    watchdog = NAVIGATION.MotionWatchdog(before, grace_sec=3.0)
+    watchdog.observe_command(_navigation_message(angular=0.2))
+
+    clock.update(utc=10_000.0, elapsed=10.1)
+    assert not watchdog.commanded_without_motion()
+    clock.update(utc=100.0, elapsed=13.0)
+    assert watchdog.commanded_without_motion()
+
+
 def test_navigation_result_wait_honors_interrupt_flag(monkeypatch) -> None:
     class FakeRospy:
         class Duration:
@@ -702,3 +715,366 @@ def test_worker_validate_only_subprocess(worker: str, payload: dict[str, object]
     assert completed.returncode == 0, completed.stderr
     result = json.loads(completed.stdout)
     assert result["ok"] is True
+
+
+def test_navigation_does_not_send_goal_after_preflight_interruption(monkeypatch) -> None:
+    calls = []
+
+    class ActionServer:
+        def send_goal(self, goal):
+            calls.append(goal)
+
+    monkeypatch.setattr(NAVIGATION, "_CANCEL_REQUESTED", True)
+    with pytest.raises(NAVIGATION.RequestError, match="before move_base dispatch"):
+        NAVIGATION._dispatch_goal(ActionServer(), object())
+    assert calls == []
+
+
+def test_navigation_records_exact_goal_before_actionlib_publishes(tmp_path, monkeypatch) -> None:
+    record = tmp_path / "goal.json"
+    monkeypatch.setenv("ROSCLAW_LIMO_GOAL_RECORD", str(record))
+    monkeypatch.setattr(NAVIGATION, "_CANCEL_REQUESTED", False)
+    goal_id = "goal-owned-by-this-worker"
+
+    def publish(message):
+        assert json.loads(record.read_text()) == {
+            "action_id": "original-action",
+            "ros_goal_id": message.goal_id.id,
+        }
+
+    manager = SimpleNamespace(send_goal_fn=publish)
+    manager.register_send_goal_fn = lambda callback: setattr(manager, "send_goal_fn", callback)
+    server = SimpleNamespace(
+        action_client=SimpleNamespace(manager=manager),
+        send_goal=lambda _: manager.send_goal_fn(
+            SimpleNamespace(goal_id=SimpleNamespace(id=goal_id))
+        ),
+    )
+
+    NAVIGATION._dispatch_goal(server, object(), action_id="original-action")
+
+    assert manager.send_goal_fn is publish
+    assert record.stat().st_mode & 0o777 == 0o600
+
+
+def test_navigation_preflight_rejects_stale_sensor_stamp() -> None:
+    message = SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace(to_sec=lambda: 8.0)))
+    with pytest.raises(NAVIGATION.RequestError, match="odometry.*stale"):
+        NAVIGATION._preflight_observation("odometry", message, 12.0, 3.0)
+
+
+def test_navigation_cannot_dispatch_without_durable_goal_directory(tmp_path, monkeypatch):
+    record = tmp_path / "goal.json"
+    monkeypatch.setenv("ROSCLAW_LIMO_GOAL_RECORD", str(record))
+    published = []
+    original_fsync = NAVIGATION.os.fsync
+
+    def fail_directory_sync(descriptor):
+        if stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            raise OSError("injected directory sync failure")
+        original_fsync(descriptor)
+
+    monkeypatch.setattr(NAVIGATION.os, "fsync", fail_directory_sync)
+    manager = SimpleNamespace(send_goal_fn=published.append)
+    manager.register_send_goal_fn = lambda callback: setattr(manager, "send_goal_fn", callback)
+    server = SimpleNamespace(
+        action_client=SimpleNamespace(manager=manager),
+        send_goal=lambda _: manager.send_goal_fn(
+            SimpleNamespace(goal_id=SimpleNamespace(id="goal-without-journal"))
+        ),
+    )
+
+    with pytest.raises(OSError, match="directory sync failure"):
+        NAVIGATION._dispatch_goal(server, object(), action_id="original-action")
+    assert published == []
+
+
+def test_navigation_preflight_records_ros_source_age() -> None:
+    message = SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace(to_sec=lambda: 10.0)))
+    assert NAVIGATION._preflight_observation("scan", message, 12.0, 4.0) == {
+        "clock_domain": "ros",
+        "source_time_sec": 10.0,
+        "checked_time_sec": 12.0,
+        "age_sec": 2.0,
+    }
+
+
+@pytest.mark.parametrize("tf_time", [0.0, 15.5, 21.0])
+def test_navigation_preflight_refuses_invalid_map_transform_before_dispatch(tf_time: float) -> None:
+    scan_stamp = SimpleNamespace(to_sec=lambda: 19.0)
+    scan = SimpleNamespace(header=SimpleNamespace(stamp=scan_stamp))
+    bad_stamp = SimpleNamespace(to_sec=lambda: tf_time)
+    with pytest.raises(NAVIGATION.RequestError, match="preflight map transform"):
+        NAVIGATION._navigation_source_observations(scan, scan, bad_stamp, 20.0)
+
+
+def test_navigation_preflight_uses_the_transforms_it_timestamps() -> None:
+    lookups = []
+    # The AMCL map->odom edge can be postdated. The composed chain is
+    # observed at the earlier odometry timestamp and both lookups use it.
+    stamps = {
+        "odom": SimpleNamespace(to_sec=lambda: 20.1),
+        "base_link": SimpleNamespace(to_sec=lambda: 19.0),
+    }
+    listener = SimpleNamespace(
+        getLatestCommonTime=lambda parent, child: stamps[child],
+        lookupTransform=lambda *args: lookups.append(args) or (args[1],),
+    )
+    scan = SimpleNamespace(header=SimpleNamespace(stamp=stamps["base_link"]))
+
+    odom, base_link, observed_stamp = NAVIGATION._read_preflight_map_transforms(listener)
+    evidence = NAVIGATION._navigation_source_observations(scan, scan, observed_stamp, 20.0)
+
+    assert (odom, base_link) == (("odom",), ("base_link",))
+    assert lookups == [("map", frame, stamps["base_link"]) for frame in stamps]
+    assert evidence["map_transform"]["source_time_sec"] == 19.0
+    assert evidence["map_transform"]["age_sec"] == 1.0
+
+
+@pytest.mark.parametrize("tf_time", [13.0, 19.0, 21.0])
+def test_navigation_final_transform_requires_fresh_post_dispatch_timestamp(tf_time: float) -> None:
+    calls = []
+    stamp = SimpleNamespace(to_sec=lambda: tf_time)
+    listener = SimpleNamespace(
+        getLatestCommonTime=lambda *_: stamp,
+        lookupTransform=lambda *args: calls.append(args),
+    )
+    rospy = SimpleNamespace(Time=SimpleNamespace(now=lambda: SimpleNamespace(to_sec=lambda: 20.0)))
+
+    with pytest.raises(NAVIGATION.RequestError, match="final map transform"):
+        NAVIGATION._final_map_transform(rospy, listener, 19.5)
+    assert calls == []
+
+
+def test_navigation_final_transform_reads_exact_time_recorded_in_evidence() -> None:
+    calls = []
+    stamp = SimpleNamespace(to_sec=lambda: 19.75)
+    listener = SimpleNamespace(
+        getLatestCommonTime=lambda *_: stamp,
+        lookupTransform=lambda *args: calls.append(args) or "pose",
+    )
+    rospy = SimpleNamespace(Time=SimpleNamespace(now=lambda: SimpleNamespace(to_sec=lambda: 20.0)))
+
+    pose, evidence = NAVIGATION._final_map_transform(rospy, listener, 19.5)
+
+    assert pose == "pose"
+    assert calls == [("map", "base_link", stamp)]
+    assert evidence["source_time_sec"] == 19.75
+    assert evidence["age_sec"] == 0.25
+
+
+def test_navigation_result_is_wall_bounded_when_ros_clock_is_frozen(monkeypatch) -> None:
+    clock = iter([0.0, 0.0, 0.1, 0.2])
+    monkeypatch.setattr(NAVIGATION, "_wall_now", lambda: next(clock), raising=False)
+    monkeypatch.setattr(NAVIGATION.time, "sleep", lambda _: None)
+    monkeypatch.setattr(NAVIGATION, "_CANCEL_REQUESTED", False)
+    rospy = SimpleNamespace(is_shutdown=lambda: False)
+    server = SimpleNamespace(get_state=lambda: 1, get_result=lambda: None)
+    watchdog = SimpleNamespace(commanded_without_motion=lambda: False)
+
+    assert NAVIGATION._wait_for_navigation_result(rospy, server, 0.2, watchdog) == "timeout"
+
+
+def test_navigation_refuses_dispatch_and_wakes_wait_when_owner_exits(monkeypatch) -> None:
+    monkeypatch.setenv("ROSCLAW_LIMO_WORKER_PARENT_PID", "105")
+    monkeypatch.setattr(NAVIGATION.os, "getppid", lambda: 1)
+    monkeypatch.setattr(NAVIGATION, "_CANCEL_REQUESTED", False)
+    server = SimpleNamespace()
+    rospy = SimpleNamespace(is_shutdown=lambda: False)
+    watchdog = SimpleNamespace(commanded_without_motion=lambda: False)
+
+    with pytest.raises(NAVIGATION.RequestError, match="owner.*before.*dispatch"):
+        NAVIGATION._dispatch_goal(server, object())
+    assert NAVIGATION._wait_for_navigation_result(rospy, server, 10.0, watchdog) == "interrupted"
+
+
+@pytest.mark.parametrize(("state", "confirmed"), [(2, True), (8, True), (3, False), (9, False)])
+def test_navigation_stop_evidence_distinguishes_goal_result_from_odometry(
+    monkeypatch, state: int, confirmed: bool
+) -> None:
+    calls = []
+    goal_id = SimpleNamespace(id="ros-goal-owned-by-worker")
+    server = SimpleNamespace(
+        gh=SimpleNamespace(
+            comm_state_machine=SimpleNamespace(action_goal=SimpleNamespace(goal_id=goal_id))
+        ),
+        cancel_goal=lambda: calls.append("cancel_goal"),
+        get_state=lambda: state,
+        get_result=lambda: object() if state != 9 else None,
+    )
+    rospy = SimpleNamespace(
+        is_shutdown=lambda: False,
+        Time=SimpleNamespace(now=lambda: SimpleNamespace(to_sec=lambda: 30.0)),
+    )
+    samples = []
+    for source_time in (29.0, 30.1, 30.1, 30.2):
+        sample = _navigation_message()
+        sample.header.stamp = SimpleNamespace(to_sec=lambda value=source_time: value)
+        samples.append(sample)
+    messages = iter(samples)
+    rospy.ROSException = type("ROSException", (Exception,), {})
+    # Each polling read uses a wall clock even when ROS time is held still.
+    wall_clock = iter(index / 100.0 for index in range(500))
+    monkeypatch.setattr(NAVIGATION, "_wall_now", lambda: next(wall_clock), raising=False)
+    rospy.Time.now = lambda: SimpleNamespace(to_sec=lambda: 30.2 if calls.count("odom") else 30.0)
+
+    def receive(*_args, **_kwargs):
+        calls.append("odom")
+        return next(messages)
+
+    rospy.wait_for_message = receive
+
+    evidence = NAVIGATION._cancel_goal_and_confirm_stop(rospy, server, object(), 2.0)
+
+    assert calls[0] == "cancel_goal"
+    assert evidence["ros_goal_id"] == goal_id.id
+    assert evidence["ros_goal_cancel_confirmed"] is confirmed
+    assert evidence["ros_goal_terminal_state"] == (None if state == 9 else state)
+    assert evidence["physical_stop_observed"] is False
+    if state == 9:
+        assert evidence["stopped_odometry"] is None
+        assert calls == ["cancel_goal"]
+    else:
+        assert evidence["stopped_odometry"]["source_time_sec"] == 30.2
+        assert calls.count("odom") == 4
+
+
+def test_active_tf_loss_blocks_next_controller_lease(monkeypatch) -> None:
+    ros_sec = 20.0
+    monkeypatch.setattr(NAVIGATION, "_wall_now", lambda: 100.0)
+    monkeypatch.setattr(NAVIGATION, "_owner_is_alive", lambda: True)
+    monkeypatch.setattr(NAVIGATION, "_CANCEL_REQUESTED", False)
+    clock = SimpleNamespace(now=lambda: SimpleNamespace(to_sec=lambda: ros_sec))
+    rospy = SimpleNamespace(Time=clock, is_shutdown=lambda: False)
+    stamp = SimpleNamespace(to_sec=lambda: 19.9)
+    message = SimpleNamespace(header=SimpleNamespace(stamp=stamp))
+    freshness = NAVIGATION.NavigationFreshness(rospy)
+    freshness.seed(NAVIGATION._navigation_source_observations(message, message, stamp, ros_sec))
+    observed = []
+
+    def missing_tf(_, __):
+        raise RuntimeError("no map -> base_link chain")
+
+    tf_listener = SimpleNamespace(getLatestCommonTime=missing_tf)
+    server = SimpleNamespace(get_state=lambda: 1)
+    watchdog = SimpleNamespace(commanded_without_motion=lambda: False)
+    controller = SimpleNamespace(boot_id="boot-a", advance=lambda *args: observed.append(args))
+    gate = SimpleNamespace(available_epoch=lambda: "boot-a")
+
+    with pytest.raises(NAVIGATION.RequestError, match="active map transform is unavailable"):
+        NAVIGATION._wait_for_navigation_result(
+            rospy, server, 120.0, watchdog, controller, gate, freshness, tf_listener
+        )
+
+    assert observed == []
+
+
+@pytest.mark.parametrize(
+    ("ros_after", "local_after", "reason"),
+    [
+        (19.5, 100.1, "moved backwards"),
+        (20.0, 101.0, "stopped advancing"),
+        (25.0, 100.1, "jumped forwards"),
+    ],
+)
+def test_active_navigation_invalidates_the_clock_epoch(monkeypatch, ros_after, local_after, reason):
+    clock = {"ros": 20.0, "local": 100.0}
+    monkeypatch.setattr(NAVIGATION, "_wall_now", lambda: clock["local"])
+    rospy = SimpleNamespace(
+        Time=SimpleNamespace(
+            now=lambda: SimpleNamespace(to_sec=lambda: clock["ros"]),
+        )
+    )
+    freshness = NAVIGATION.NavigationFreshness(rospy)
+    clock.update(ros=ros_after, local=local_after)
+    with pytest.raises(NAVIGATION.RequestError, match=reason):
+        freshness.require_clock()
+
+    # A later number in the old range cannot restore an invalidated action.
+    clock.update(ros=20.2, local=101.1)
+    with pytest.raises(NAVIGATION.RequestError, match=reason):
+        freshness.require_clock()
+
+
+@pytest.mark.parametrize(("stale_source", "expiry"), [("odometry", 3.0), ("scan", 4.0)])
+def test_replayed_sources_do_not_extend_active_navigation(monkeypatch, stale_source, expiry):
+    clock = {"ros": 20.0, "local": 100.0}
+    monkeypatch.setattr(NAVIGATION, "_wall_now", lambda: clock["local"])
+    rospy = SimpleNamespace(
+        Time=SimpleNamespace(
+            now=lambda: SimpleNamespace(to_sec=lambda: clock["ros"]),
+        )
+    )
+
+    def stamp(value):
+        return SimpleNamespace(to_sec=lambda: value)
+
+    def sample(value):
+        return SimpleNamespace(header=SimpleNamespace(stamp=stamp(value)))
+
+    initial = sample(19.9)
+    freshness = NAVIGATION.NavigationFreshness(rospy)
+    freshness.seed(NAVIGATION._navigation_source_observations(initial, initial, stamp(19.9), 20.0))
+    for step in range(1, int(expiry * 4) + 1):
+        clock.update(ros=20.0 + step / 8, local=100.0 + step / 4)
+        for source in ("odometry", "scan"):
+            message = (
+                sample(19.8 if step % 2 else 19.9)
+                if source == stale_source
+                else sample(clock["ros"] - 0.02)
+            )
+            accepted = freshness.observe(source, message)
+            assert accepted == (source != stale_source)
+        if clock["local"] < 100.0 + expiry:
+            freshness.require_sources(lambda: stamp(clock["ros"] - 0.01))
+
+    with pytest.raises(NAVIGATION.RequestError, match=f"active {stale_source} did not advance"):
+        freshness.require_sources(lambda: stamp(clock["ros"] - 0.01))
+
+
+def test_future_observation_invalidates_active_navigation(monkeypatch):
+    monkeypatch.setattr(NAVIGATION, "_wall_now", lambda: 100.0)
+    clock = {"ros": 20.0}
+    rospy = SimpleNamespace(
+        Time=SimpleNamespace(
+            now=lambda: SimpleNamespace(to_sec=lambda: clock["ros"]),
+        )
+    )
+    freshness = NAVIGATION.NavigationFreshness(rospy)
+    future = SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace(to_sec=lambda: 20.1)))
+    assert not freshness.observe("scan", future)
+    clock["ros"] = 20.2
+    with pytest.raises(NAVIGATION.RequestError, match="active scan timestamp is outside"):
+        freshness.require_sources(lambda: SimpleNamespace(to_sec=lambda: 20.19))
+
+
+def test_clock_rollback_retains_exact_cancel_result_without_odometry(monkeypatch):
+    calls = []
+    clock = {"ros": 30.0, "local": 100.0}
+    monkeypatch.setattr(NAVIGATION, "_wall_now", lambda: clock["local"])
+    rospy = SimpleNamespace(
+        is_shutdown=lambda: False,
+        Time=SimpleNamespace(now=lambda: SimpleNamespace(to_sec=lambda: clock["ros"])),
+        wait_for_message=lambda *_args, **_kwargs: pytest.fail("ROS epoch was invalidated"),
+    )
+    freshness = NAVIGATION.NavigationFreshness(rospy)
+    clock.update(ros=12.0, local=100.1)
+    with pytest.raises(NAVIGATION.RequestError, match="ROS clock moved backwards"):
+        freshness.require_clock()
+
+    goal = SimpleNamespace(goal_id=SimpleNamespace(id="the-recorded-goal"))
+    server = SimpleNamespace(
+        gh=SimpleNamespace(comm_state_machine=SimpleNamespace(action_goal=goal)),
+        cancel_goal=lambda: calls.append("cancel"),
+        get_state=lambda: 2,
+        get_result=object,
+    )
+    evidence = NAVIGATION._cancel_goal_and_confirm_stop(
+        rospy, server, object(), 2.0, freshness=freshness
+    )
+
+    assert calls == ["cancel"]
+    assert evidence["ros_goal_id"] == "the-recorded-goal"
+    assert evidence["ros_goal_cancel_confirmed"] is True
+    assert evidence["stopped_odometry"] is None
+    assert evidence["physical_stop_observed"] is False
