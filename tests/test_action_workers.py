@@ -906,6 +906,39 @@ def test_navigation_prepare_has_a_bounded_timeout(dispatch_channel, monkeypatch)
     assert not published
 
 
+def test_navigation_preserves_exact_goal_if_actionlib_raises_after_publish(dispatch_channel):
+    parent, _child, _journal = dispatch_channel
+    published = []
+    server = _fake_ros_publish(published)
+    original = server.send_goal
+
+    def interrupted(goal):
+        original(goal)
+        raise RuntimeError("actionlib lost its goal handle")
+
+    def approve():
+        with parent.makefile("rb") as source:
+            request = json.loads(source.readline())
+        response = {**request, "type": "commit", "expires_monotonic": time.monotonic() + 0.75}
+        parent.sendall(json.dumps(response).encode() + b"\n")
+
+    server.send_goal = interrupted
+    thread = threading.Thread(target=approve, daemon=True)
+    thread.start()
+    try:
+        with pytest.raises(NAVIGATION.NavigationError, match="lost its goal handle") as error:
+            NAVIGATION._dispatch_goal(server, object(), action_id="original-action")
+    finally:
+        thread.join(timeout=2)
+    assert not thread.is_alive()
+    assert published == ["goal-owned-by-this-worker"]
+    assert error.value.stop_evidence == {
+        "ros_goal_id": "goal-owned-by-this-worker",
+        "dispatch_uncertain": True,
+        "physical_stop_observed": False,
+    }
+
+
 def test_navigation_preflight_rejects_stale_sensor_stamp() -> None:
     message = SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace(to_sec=lambda: 8.0)))
     with pytest.raises(NAVIGATION.RequestError, match="odometry.*stale"):

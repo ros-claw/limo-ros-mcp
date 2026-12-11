@@ -632,10 +632,11 @@ def _dispatch_prepared_goal(
 ):
     manager = server.action_client.manager
     publish_goal = manager.send_goal_fn
-    attempted = []
+    prepared = []
+    publishing = []
 
     def record_goal_and_publish(message):
-        if attempted:
+        if prepared:
             raise RequestError("navigation permits one ROS goal per worker")
         goal_id = message.goal_id.id
         if (
@@ -646,7 +647,7 @@ def _dispatch_prepared_goal(
             or any(not 33 <= ord(value) <= 126 for value in goal_id)
         ):
             raise RequestError("navigation dispatch identity is invalid")
-        attempted.append(goal_id)
+        prepared.append(goal_id)
         record = json.dumps({"action_id": action_id, "ros_goal_id": goal_id})
         descriptor = os.open(
             record_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
@@ -672,23 +673,27 @@ def _dispatch_prepared_goal(
                 raise RequestError("navigation dispatch commit expired during final preflight")
         except RequestError as exc:
             raise PreDispatchError(str(exc), goal_id)
-        try:
-            publish_goal(message)
-        except Exception as exc:
+        publishing.append(goal_id)
+        publish_goal(message)
+
+    manager.register_send_goal_fn(record_goal_and_publish)
+    try:
+        server.send_goal(goal)
+        if not publishing:
+            raise RequestError("actionlib returned without invoking the navigation publisher")
+    except Exception as exc:
+        if publishing:
             # A publisher error after commit cannot prove the goal was absent.
             # The daemon must reconcile the original durable goal ID.
             raise NavigationError(
                 str(exc),
                 {
-                    "ros_goal_id": goal_id,
+                    "ros_goal_id": publishing[0],
                     "dispatch_uncertain": True,
                     "physical_stop_observed": False,
                 },
             )
-
-    manager.register_send_goal_fn(record_goal_and_publish)
-    try:
-        server.send_goal(goal)
+        raise
     finally:
         manager.register_send_goal_fn(publish_goal)
 
