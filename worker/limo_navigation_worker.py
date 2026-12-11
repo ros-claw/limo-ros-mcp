@@ -5,15 +5,26 @@ The worker accepts one exact JSON request on stdin and writes one JSON result
 on stdout.  It has no generic topic-publish or arbitrary action surface.
 """
 
+import errno
+import fcntl
 import json
 import math
 import os
+import re
+import select
 import signal
+import socket
+import stat
 import sys
 import threading
 import time
+from contextlib import closing
 
 PROTOCOL = "rosclaw.limo.worker.v1"
+DISPATCH_PROTOCOL = "rosclaw.limo.dispatch.v2"
+DISPATCH_MAX_BYTES = 4096
+DISPATCH_WAIT_SEC = 1.0
+DISPATCH_MAX_GRANT_SEC = 1.0
 SCHEMA = "limo.navigation.v2"
 MAX_REQUEST_BYTES = 65536
 MIN_OBSERVED_TRANSLATION_M = 0.02
@@ -37,6 +48,7 @@ try:
     STRING_TYPES = (basestring,)  # type: ignore[name-defined]  # noqa: F821
 except NameError:
     STRING_TYPES = (str,)
+SOCKET_NAME_TYPES = STRING_TYPES + (bytes,)
 
 
 class RequestError(Exception):
@@ -47,6 +59,12 @@ class NavigationError(RequestError):
     def __init__(self, message, stop_evidence):
         RequestError.__init__(self, message)
         self.stop_evidence = stop_evidence
+
+
+class PreDispatchError(RequestError):
+    def __init__(self, message, goal_id):
+        RequestError.__init__(self, message)
+        self.goal_id = goal_id
 
 
 def _wall_now():
@@ -484,17 +502,152 @@ def _require_dispatch_owner():
         raise RequestError("navigation worker interrupted before move_base dispatch")
 
 
-def _dispatch_goal(server, goal, action_id=None):
+def _dispatch_channel():
+    expected_parent = os.environ.get("ROSCLAW_LIMO_WORKER_PARENT_PID", "")
+    fd = os.environ.get("ROSCLAW_LIMO_DISPATCH_FD", "")
+    generation = os.environ.get("ROSCLAW_LIMO_DISPATCH_GENERATION", "")
+    if (
+        not expected_parent.isdigit()
+        or len(expected_parent) > 16
+        or int(expected_parent) != os.getppid()
+        or not fd.isdigit()
+        or len(fd) > 8
+        or int(fd) < 3
+        or not re.match(r"^[A-Za-z0-9_.:-]{1,128}\Z", generation)
+    ):
+        raise RequestError("navigation worker requires an inherited dispatch channel")
+    try:
+        if not stat.S_ISSOCK(os.fstat(int(fd)).st_mode):
+            raise RequestError("navigation dispatch channel is not a socket")
+        fcntl.fcntl(int(fd), fcntl.F_SETFD, fcntl.FD_CLOEXEC)
+        channel = socket.fromfd(int(fd), socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            if channel.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_STREAM:
+                raise RequestError("navigation dispatch channel must be a stream")
+            if not isinstance(channel.getsockname(), SOCKET_NAME_TYPES):
+                raise RequestError("navigation dispatch channel must be local")
+            channel.getpeername()
+        except Exception:
+            channel.close()
+            raise
+    except (OSError, socket.error):
+        raise RequestError("navigation dispatch channel is unavailable")
+    return channel, generation
+
+
+def _without_duplicate_keys(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate dispatch fields")
+    return result
+
+
+def _request_dispatch_commit(channel, generation, action_id, goal_id, monotonic_now):
+    identity = {
+        "protocol": DISPATCH_PROTOCOL,
+        "action_id": action_id,
+        "ros_goal_id": goal_id,
+        "daemon_generation": generation,
+    }
+    request = dict(identity, type="prepare")
+    frame = json.dumps(request, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
+    if len(frame) > DISPATCH_MAX_BYTES:
+        raise RequestError("navigation dispatch prepare is oversized")
+    deadline = monotonic_now() + DISPATCH_WAIT_SEC
+    try:
+        channel.settimeout(DISPATCH_WAIT_SEC)
+        channel.sendall(frame)
+        response = b""
+        while b"\n" not in response:
+            _require_dispatch_owner()
+            remaining = deadline - monotonic_now()
+            if remaining <= 0:
+                raise RequestError("navigation dispatch commit timed out")
+            try:
+                readable, _, _ = select.select([channel], [], [], min(remaining, 0.05))
+            except select.error as exc:
+                if exc.args and exc.args[0] == errno.EINTR:
+                    continue  # Python 2 reports delivered signals as interrupted syscalls.
+                raise
+            if not readable:
+                continue
+            chunk = channel.recv(DISPATCH_MAX_BYTES + 1 - len(response))
+            if not chunk:
+                raise RequestError("navigation dispatch channel closed before commit")
+            response += chunk
+            if len(response) > DISPATCH_MAX_BYTES:
+                raise RequestError("navigation dispatch reply is oversized")
+    except socket.timeout:  # noqa: UP041 - Python 2 uses socket.timeout.
+        raise RequestError("navigation dispatch commit timed out")
+    except (OSError, select.error, socket.error):
+        raise RequestError("navigation dispatch channel failed before commit")
+    if not response.endswith(b"\n") or response.count(b"\n") != 1:
+        raise RequestError("navigation dispatch reply contains multiple frames")
+    try:
+        reply = json.loads(response.decode("utf-8"), object_pairs_hook=_without_duplicate_keys)
+    except ValueError:
+        raise RequestError("navigation dispatch reply is malformed")
+    if not isinstance(reply, dict):
+        raise RequestError("navigation dispatch reply is malformed")
+    if reply == dict(identity, type="reject"):
+        raise RequestError("navigation dispatch was rejected by daemon")
+    expiry = _finite("dispatch commit expiry", reply.pop("expires_monotonic", None))
+    if reply != dict(identity, type="commit"):
+        raise RequestError("navigation dispatch commit identity mismatch")
+    now = monotonic_now()
+    if not now < expiry <= now + DISPATCH_MAX_GRANT_SEC or now >= deadline:
+        raise RequestError("navigation dispatch commit is expired or unbounded")
+    return expiry
+
+
+def _dispatch_goal(server, goal, action_id=None, check_freshness=None):
+    from limo_controller_lease import monotonic_now
+
+    channel, generation, record_path = _check_dispatch_config()
+    with closing(channel):
+        _dispatch_prepared_goal(
+            server,
+            goal,
+            action_id,
+            record_path,
+            channel,
+            generation,
+            monotonic_now,
+            check_freshness,
+        )
+
+
+def _check_dispatch_config():
+    """Validate daemon-owned settings before initializing ROS or preparing a goal."""
     _require_dispatch_owner()
     record_path = os.environ.get("ROSCLAW_LIMO_GOAL_RECORD")
     if not record_path:
-        server.send_goal(goal)
-        return
+        raise RequestError("navigation worker requires a durable goal journal")
+    channel, generation = _dispatch_channel()
+    return channel, generation, record_path
+
+
+def _dispatch_prepared_goal(
+    server, goal, action_id, record_path, channel, generation, monotonic_now, check_freshness
+):
     manager = server.action_client.manager
     publish_goal = manager.send_goal_fn
+    attempted = []
 
     def record_goal_and_publish(message):
-        record = json.dumps({"action_id": action_id, "ros_goal_id": message.goal_id.id})
+        if attempted:
+            raise RequestError("navigation permits one ROS goal per worker")
+        goal_id = message.goal_id.id
+        if (
+            not isinstance(action_id, STRING_TYPES)
+            or not 0 < len(action_id) <= 256
+            or not isinstance(goal_id, STRING_TYPES)
+            or not 0 < len(goal_id) <= 200
+            or any(not 33 <= ord(value) <= 126 for value in goal_id)
+        ):
+            raise RequestError("navigation dispatch identity is invalid")
+        attempted.append(goal_id)
+        record = json.dumps({"action_id": action_id, "ros_goal_id": goal_id})
         descriptor = os.open(
             record_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
         )
@@ -507,8 +660,31 @@ def _dispatch_goal(server, goal, action_id=None):
             os.fsync(directory)
         finally:
             os.close(directory)
-        _require_dispatch_owner()
-        publish_goal(message)
+        try:
+            _require_dispatch_owner()
+            expiry = _request_dispatch_commit(
+                channel, generation, action_id, goal_id, monotonic_now
+            )
+            if check_freshness is not None:
+                check_freshness()
+            _require_dispatch_owner()
+            if monotonic_now() >= expiry:
+                raise RequestError("navigation dispatch commit expired during final preflight")
+        except RequestError as exc:
+            raise PreDispatchError(str(exc), goal_id)
+        try:
+            publish_goal(message)
+        except Exception as exc:
+            # A publisher error after commit cannot prove the goal was absent.
+            # The daemon must reconcile the original durable goal ID.
+            raise NavigationError(
+                str(exc),
+                {
+                    "ros_goal_id": goal_id,
+                    "dispatch_uncertain": True,
+                    "physical_stop_observed": False,
+                },
+            )
 
     manager.register_send_goal_fn(record_goal_and_publish)
     try:
@@ -724,6 +900,8 @@ def _wait_for_post_dispatch_amcl(
 
 
 def _run_ros(request):
+    dispatch_channel, _, _ = _check_dispatch_config()
+    dispatch_channel.close()
     import actionlib
     import rosgraph
     import rospy
@@ -844,9 +1022,20 @@ def _run_ros(request):
 
         odom_subscriber = rospy.Subscriber("/odom", Odometry, capture_odometry, queue_size=1)
         scan_subscriber = rospy.Subscriber("/scan", LaserScan, capture_scan, queue_size=1)
-        freshness.require_sources(lambda: listener.getLatestCommonTime("map", "base_link"))
-        dispatched_wall = time.time()
-        _dispatch_goal(server, goal, action_id=request["action_id"])
+        dispatch_times = {}
+
+        def require_current_preflight():
+            freshness.require_sources(lambda: listener.getLatestCommonTime("map", "base_link"))
+            if gate.available_epoch() != boot_id or controller._fresh_supervision() is None:
+                raise RequestError("controller epoch or daemon supervision changed before dispatch")
+            dispatch_times["ros"] = freshness.require_clock()
+            dispatch_times["wall"] = time.time()
+
+        _dispatch_goal(
+            server, goal, action_id=request["action_id"], check_freshness=require_current_preflight
+        )
+        dispatched_wall = dispatch_times["wall"]
+        dispatched_ros_sec = dispatch_times["ros"]
         goal_dispatched = True
         goal_id = _ros_goal_id(server)
         try:
@@ -1045,6 +1234,18 @@ def main():
             "error_code": "LIMO_NAVIGATION_WORKER_FAILED",
             "error": str(exc),
             "stop_evidence": exc.stop_evidence,
+        }
+    except (RequestError, OSError, RuntimeError) as exc:
+        return {
+            "protocol": PROTOCOL,
+            "ok": False,
+            "accepted": False,
+            "dispatch_phase": "PRE_DISPATCH",
+            "action_id": request["action_id"],
+            "ros_goal_id": exc.goal_id if isinstance(exc, PreDispatchError) else None,
+            "operation": request["operation"],
+            "error_code": "LIMO_NAVIGATION_WORKER_FAILED",
+            "error": str(exc),
         }
 
 

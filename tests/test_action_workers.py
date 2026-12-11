@@ -6,10 +6,13 @@ import importlib.util
 import json
 import math
 import os
+import socket
 import stat
 import struct
 import subprocess
 import sys
+import threading
+import time
 from io import StringIO
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -31,6 +34,7 @@ def _load(name: str) -> ModuleType:
 TONE = _load("limo_tone_worker.py")
 NAVIGATION = _load("limo_navigation_worker.py")
 sys.modules["limo_tone_worker"] = TONE
+sys.modules["limo_controller_lease"] = _load("limo_controller_lease.py")
 SPEECH = _load("limo_speech_worker.py")
 
 
@@ -730,19 +734,24 @@ def test_navigation_does_not_send_goal_after_preflight_interruption(monkeypatch)
     assert calls == []
 
 
-def test_navigation_records_exact_goal_before_actionlib_publishes(tmp_path, monkeypatch) -> None:
-    record = tmp_path / "goal.json"
-    monkeypatch.setenv("ROSCLAW_LIMO_GOAL_RECORD", str(record))
+@pytest.fixture
+def dispatch_channel(tmp_path, monkeypatch):
+    journal = tmp_path / "goal.json"
+    parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    monkeypatch.setenv("ROSCLAW_LIMO_GOAL_RECORD", str(journal))
+    monkeypatch.setenv("ROSCLAW_LIMO_DISPATCH_FD", str(child.fileno()))
+    monkeypatch.setenv("ROSCLAW_LIMO_DISPATCH_GENERATION", "fixture-guardian-1")
+    monkeypatch.setenv("ROSCLAW_LIMO_WORKER_PARENT_PID", str(os.getppid()))
     monkeypatch.setattr(NAVIGATION, "_CANCEL_REQUESTED", False)
-    goal_id = "goal-owned-by-this-worker"
+    try:
+        yield parent, child, journal
+    finally:
+        parent.close()
+        child.close()
 
-    def publish(message):
-        assert json.loads(record.read_text()) == {
-            "action_id": "original-action",
-            "ros_goal_id": message.goal_id.id,
-        }
 
-    manager = SimpleNamespace(send_goal_fn=publish)
+def _fake_ros_publish(published, goal_id="goal-owned-by-this-worker"):
+    manager = SimpleNamespace(send_goal_fn=lambda message: published.append(message.goal_id.id))
     manager.register_send_goal_fn = lambda callback: setattr(manager, "send_goal_fn", callback)
     server = SimpleNamespace(
         action_client=SimpleNamespace(manager=manager),
@@ -750,11 +759,151 @@ def test_navigation_records_exact_goal_before_actionlib_publishes(tmp_path, monk
             SimpleNamespace(goal_id=SimpleNamespace(id=goal_id))
         ),
     )
+    return server
 
-    NAVIGATION._dispatch_goal(server, object(), action_id="original-action")
 
-    assert manager.send_goal_fn is publish
-    assert record.stat().st_mode & 0o777 == 0o600
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "commit",
+        "reject",
+        "wrong-action",
+        "wrong-goal",
+        "wrong-generation",
+        "bad-json",
+        "duplicate-key",
+        "expired",
+        "overlong-expiry",
+        "eof",
+        "oversize",
+        "split",
+        "cancel",
+        "stale",
+    ],
+)
+def test_navigation_requires_exact_live_commit_before_publication(
+    dispatch_channel, monkeypatch, reply
+):
+    parent, _child, journal = dispatch_channel
+    published = []
+    prepared = []
+    response_failures = []
+    server = _fake_ros_publish(published)
+    real_publish = server.action_client.manager.send_goal_fn
+
+    def responder():
+        try:
+            parent.settimeout(2)
+            request = json.loads(parent.makefile("rb").readline())
+            assert json.loads(journal.read_text()) == {
+                "action_id": "original-action",
+                "ros_goal_id": "goal-owned-by-this-worker",
+            }
+            assert published == []
+            prepared.append(request)
+            if reply == "eof":
+                parent.shutdown(socket.SHUT_WR)
+                return
+            response = {**request, "type": "commit", "expires_monotonic": time.monotonic() + 0.75}
+            if reply == "reject":
+                response["type"] = "reject"
+                response.pop("expires_monotonic")
+            if reply == "wrong-action":
+                response["action_id"] = "another-action"
+            if reply == "wrong-goal":
+                response["ros_goal_id"] = "another-goal"
+            if reply == "wrong-generation":
+                response["daemon_generation"] = "different-generation"
+            if reply == "expired":
+                response["expires_monotonic"] = time.monotonic() - 0.1
+            if reply == "overlong-expiry":
+                response["expires_monotonic"] = time.monotonic() + 10
+            if reply == "cancel":
+                NAVIGATION._request_cancel()
+                response["type"] = "reject"
+                response.pop("expires_monotonic")
+            frame = json.dumps(response).encode() + b"\n"
+            if reply == "bad-json":
+                frame = b"not JSON\n"
+            if reply == "duplicate-key":
+                frame = frame.replace(b'"type": "commit"', b'"type":"reject","type": "commit"')
+            if reply == "oversize":
+                frame = b" " * 4096 + frame
+            if reply == "split":
+                parent.sendall(frame[:9])
+                parent.sendall(frame[9:])
+            else:
+                parent.sendall(frame)
+        except Exception as exc:
+            response_failures.append(exc)
+
+    checks = []
+
+    def require_fresh():
+        checks.append(True)
+        if reply == "stale":
+            raise NAVIGATION.RequestError("stale source before publication")
+
+    thread = threading.Thread(target=responder, daemon=True)
+    thread.start()
+    try:
+        if reply in {"commit", "split"}:
+            NAVIGATION._dispatch_goal(
+                server,
+                object(),
+                action_id="original-action",
+                check_freshness=require_fresh,
+            )
+        else:
+            with pytest.raises(NAVIGATION.RequestError):
+                NAVIGATION._dispatch_goal(
+                    server,
+                    object(),
+                    action_id="original-action",
+                    check_freshness=require_fresh,
+                )
+    finally:
+        thread.join(timeout=3)
+    assert not thread.is_alive()
+    assert not response_failures
+    assert prepared == [
+        {
+            "protocol": "rosclaw.limo.dispatch.v2",
+            "type": "prepare",
+            "action_id": "original-action",
+            "ros_goal_id": "goal-owned-by-this-worker",
+            "daemon_generation": "fixture-guardian-1",
+        }
+    ]
+    assert published == (["goal-owned-by-this-worker"] if reply in {"commit", "split"} else [])
+    assert checks == ([True] if reply in {"commit", "split", "stale"} else [])
+    assert server.action_client.manager.send_goal_fn is real_publish
+    assert stat.S_IMODE(journal.stat().st_mode) == 0o600
+
+
+def test_navigation_refuses_to_publish_without_dispatch_channel(dispatch_channel, monkeypatch):
+    _parent, _child, journal = dispatch_channel
+    monkeypatch.delenv("ROSCLAW_LIMO_DISPATCH_FD")
+    published = []
+    with pytest.raises(NAVIGATION.RequestError, match="dispatch channel"):
+        NAVIGATION._dispatch_goal(
+            _fake_ros_publish(published), object(), action_id="original-action"
+        )
+    assert published == []
+    assert not journal.exists()
+
+
+def test_navigation_prepare_has_a_bounded_timeout(dispatch_channel, monkeypatch):
+    parent, _child, journal = dispatch_channel
+    monkeypatch.setattr(NAVIGATION, "DISPATCH_WAIT_SEC", 0.03, raising=False)
+    published = []
+    with pytest.raises(NAVIGATION.RequestError, match="timed out"):
+        NAVIGATION._dispatch_goal(
+            _fake_ros_publish(published), object(), action_id="original-action"
+        )
+    assert json.loads(parent.recv(4096))["type"] == "prepare"
+    assert journal.is_file()
+    assert not published
 
 
 def test_navigation_preflight_rejects_stale_sensor_stamp() -> None:
@@ -763,9 +912,7 @@ def test_navigation_preflight_rejects_stale_sensor_stamp() -> None:
         NAVIGATION._preflight_observation("odometry", message, 12.0, 3.0)
 
 
-def test_navigation_cannot_dispatch_without_durable_goal_directory(tmp_path, monkeypatch):
-    record = tmp_path / "goal.json"
-    monkeypatch.setenv("ROSCLAW_LIMO_GOAL_RECORD", str(record))
+def test_navigation_cannot_dispatch_without_durable_goal_directory(dispatch_channel, monkeypatch):
     published = []
     original_fsync = NAVIGATION.os.fsync
 
