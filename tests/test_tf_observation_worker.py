@@ -200,3 +200,75 @@ def test_ros_remapping_arguments_are_not_accepted(tmp_path: Path) -> None:
     assert result.returncode == 1
     assert sample == {"protocol": PROTOCOL, "ok": False, "error_code": "INVALID_REQUEST"}
     assert result.stderr == ""
+
+
+TOPICS = """
+class Sample(object):
+    pass
+
+def wait_for_message(topic, kind, timeout):
+    assert 0 < timeout <= 1
+    if mode == "missing":
+        raise RuntimeError("timeout")
+    assert (topic,kind) in (("/odom", Odometry), ("/scan", LaserScan))
+    message = Sample()
+    message.header = Sample()
+    message.header.stamp = Time(1800000100, 310000000 if mode=='future_msg' else 110000001)
+    if mode == 'sim_msg':
+        global simulated
+        simulated=True
+    if topic == "/odom":
+        message.header.frame_id = "odom"
+        message.child_frame_id = "other" if mode=="other" else "base_link"
+        message.twist = message
+        message.linear = message.angular = message
+        message.x, message.y, message.z = 0.2,0.,float("nan") if mode=="nan" else 0.02
+    else:
+        message.header.frame_id="laser_link"
+        message.ranges=[0.42,float("inf"),1.,2.,3.]
+        message.angle_min,message.angle_max,message.angle_increment=-1.,1.,0.5
+        message.range_min,message.range_max=0.1,10.
+    return message
+class Odometry(object):
+    pass
+class LaserScan(object):
+    pass
+"""
+
+
+@pytest.mark.parametrize(
+    "mode", ["success", "missing", "future_msg", "sim_msg", "other", "nan", "sim", "unavailable"]
+)
+def test_fixed_diagnostics_channel(tmp_path: Path, mode: str) -> None:
+    (tmp_path / "rospy.py").write_text(ROSPY_STUB + TOPICS)
+    (tmp_path / "tf.py").write_text(TF_STUB)
+    for package in ("nav_msgs", "sensor_msgs"):
+        root = tmp_path / package
+        root.mkdir()
+        (root / "__init__.py").touch()
+        (root / "msg.py").write_text("from rospy import Odometry, LaserScan")
+    script = "__name__='worker'\n" + WORKER.read_text() + "\nserve_diagnostics()"
+    proc = subprocess.run(
+        [sys.executable, "-B", "-u", "-c", script],
+        input="??!" if mode == "success" else "?",
+        text=True,
+        capture_output=True,
+        timeout=5,
+        env={"FIXTURE_MODE": mode, "PYTHONPATH": str(tmp_path)},
+    )
+    frames = proc.stdout.splitlines()
+    assert len(frames) == (2 if mode == "success" else 1), proc.stderr
+    assert proc.stderr.count("ros startup can log") == 1
+    for frame in frames:
+        data = json.loads(frame[1:])
+        assert data["protocol"] == "rosclaw.limo.diagnostics.v1"
+        if mode == "success":
+            assert frame[0] == "0" and data["ok"]
+            assert data["pose"]["source_time"]["nsecs"] == 123456789
+            assert data["odometry"]["source_time"]["nsecs"] == 110000001
+            assert data["odometry"]["linear"] == [0.2, 0.0, 0.02]
+            assert data["scan"]["header"]["stamp"]["nsecs"] == 110000001
+            assert data["scan"]["ranges"][1] == "inf"
+        else:
+            assert frame[0] == "1" and data["ok"] is False
+            assert set(data) == {"ok", "protocol", "error_code"}

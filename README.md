@@ -167,3 +167,15 @@ no speech recognition is claimed.
 ## License
 
 MIT
+
+### Candidate diagnostic worker
+
+The optional `rosclaw.limo.diagnostics.v1` channel in the timestamped TF
+worker is for the matching, revision-locked rosclawd observer. Each fixed
+trigger requests one set of map-to-base TF, /odom twist and /scan ranges
+under a shared wall-clock check. The samples have separate header stamps.
+The supervisor must validate freshness and skew and bound startup, I/O,
+and shutdown. The worker provides no operation for changing topics or
+publishing commands. The one-shot pose v2 protocol remains unchanged.
+This development contract needs a new signed Robot Pack and field
+qualification before deployment.
