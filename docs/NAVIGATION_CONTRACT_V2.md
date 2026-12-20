@@ -48,10 +48,26 @@ confirmation, `rosclawd` injects an opaque one-shot permit and launches the
 revision-locked `limo_navigation_worker.py`. The worker independently requires
 fresh stamped lidar, odometry and a common `map -> base_link` TF time, a
 zero chassis error code, and a live `/move_base` action server before
-dispatch. During navigation the worker checks those three sources before each
-controller lease renewal. The maximum source ages and intervals without new
-source timestamps are 3 seconds for odometry and TF and 4 seconds for the scan.
-Duplicate or reordered odometry and scan messages do not renew freshness.
+dispatch. Each source must advance beyond its initial timestamp before the
+goal can be prepared. The worker checks again at publication and before each
+controller lease renewal. ROS capture age limits are 3 s for odometry and TF
+and 4 s for the scan. The independent local progress deadline is 500 ms for
+each source while commanding. Delayed, advancing scans can meet both checks.
+Repeated or reordered timestamps cannot renew freshness. A later sample cannot
+erase a missed deadline. After the controller lease ends, final TF verification
+uses the measured stopped odometry timestamps described below.
+
+The fixed navigation profile requires a forward-facing `laser_link`, consistent
+angular geometry, at least 40% usable returns and a usable front sector (±30°)
+with at least 0.35 m clearance. A positive infinity supplies the sensor's maximum
+range for clearance. NaNs and zero slots supply no coverage. A negative infinity
+or positive sub-minimum range in front blocks motion. See the
+[LaserScan fields](https://github.com/ros/common_msgs/blob/noetic-devel/sensor_msgs/msg/LaserScan.msg)
+and [REP 117](https://github.com/ros-infrastructure/rep/blob/master/rep-0117.rst).
+These checks supplement local collision avoidance and the independent stop path.
+They establish no physical stopping distance. Each installation still needs
+qualification of the mounting, scan delays, braking and independent stop under
+its permitted operating conditions.
 
 The worker invalidates the action's sampled ROS clock epoch on rollback, a
 forward step more than 1 second beyond local elapsed time, or a 1-second stall.

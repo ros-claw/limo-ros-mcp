@@ -36,6 +36,10 @@ MOTION_RESPONSE_GRACE_SEC = 3.0
 ODOMETRY_MAX_AGE_SEC = 3.0
 SCAN_MAX_AGE_SEC = 4.0
 MAP_TRANSFORM_MAX_AGE_SEC = 3.0
+# Sensor transport liveness is separate from the age of each ROS capture.
+SOURCE_PROGRESS_SEC = 0.5
+LASER_MIN_USABLE_RATIO = 0.40
+FRONT_CLEARANCE_M = 0.35
 ROS_CLOCK_STALL_SEC = 1.0
 ROS_CLOCK_FORWARD_SKEW_SEC = 1.0
 RESULT_POLL_SEC = 0.1
@@ -60,7 +64,7 @@ class SensorError(RequestError):
 
     def __init__(self, name, message, stale=False):
         RequestError.__init__(self, message)
-        self.sensor = "map_transform" if name.endswith("map transform") else name
+        self.sensor = "map_transform" if name.endswith("map transform") else name.split(" ")[-1]
         self.code = "PREFLIGHT_EVIDENCE_STALE" if stale else "CAPABILITY_READINESS_UNAVAILABLE"
 
 
@@ -318,6 +322,48 @@ def _require_compatible_goal_tolerance(requested, active):
         )
 
 
+def _scan_quality(scan):
+    """The fixed Limo profile expects a forward-facing laser_link."""
+    try:
+        ranges = scan.ranges
+        if scan.header.frame_id != "laser_link" or not 2 <= len(ranges) <= 8192:
+            raise ValueError
+        low = _finite("range_min", scan.range_min)
+        high = _finite("range_max", scan.range_max)
+        start = _finite("angle_min", scan.angle_min)
+        end = _finite("angle_max", scan.angle_max)
+        step = _finite("angle_increment", scan.angle_increment)
+        if (
+            not 0 <= low < high
+            or not 0 < step <= 2 * math.pi
+            or not 0 < end - start <= 2 * math.pi + 0.01
+            or abs((end - start) / step - (len(ranges) - 1)) > 1.01
+        ):
+            raise ValueError
+        usable = 0
+        front = None
+        for i, value in enumerate(ranges):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError
+            angle = (start + i * step + math.pi) % (2 * math.pi) - math.pi
+            forward = abs(angle) <= math.pi / 6
+            if value == float("inf"):
+                value = high
+            elif forward and (value == -float("inf") or 0 < value < low):
+                raise ValueError
+            if value > 0 and low <= value <= high:
+                usable += 1
+                if forward:
+                    front = value if front is None else min(front, value)
+    except (AttributeError, ValueError, TypeError, ArithmeticError, RequestError):
+        raise SensorError("scan", "invalid scan geometry, frame or range")
+    if usable < len(ranges) * LASER_MIN_USABLE_RATIO or front is None:
+        raise SensorError("scan", "insufficient scan coverage")
+    if front < FRONT_CLEARANCE_M:
+        raise SensorError("scan", "insufficient scan front clearance")
+    return {"frame_id": scan.header.frame_id, "usable_count": usable, "front_min_m": front}
+
+
 def _preflight_observation(name, message, checked_ros_sec, max_age_sec):
     try:
         stamp = message.header.stamp
@@ -454,10 +500,21 @@ class NavigationFreshness:
                 for name in self.max_ages
             }
 
-    def _record(self, source, stamp, elapsed):
+    def _check_progress(self, name, elapsed):
+        if elapsed - self.sources[name][1] >= SOURCE_PROGRESS_SEC:
+            raise SensorError(
+                name,
+                "active %s did not advance within %.1f sec" % (name, SOURCE_PROGRESS_SEC),
+                stale=True,
+            )
+
+    def _record(self, source, stamp, elapsed, monitor=True):
         previous = self.sources.get(source)
         if previous is not None and stamp <= previous[0]:
             return False
+        if previous is not None and monitor:
+            # A late arrival between two renewal checks must not erase a stall.
+            self._check_progress(source, elapsed)
         self.sources[source] = (stamp, elapsed)
         return True
 
@@ -468,19 +525,32 @@ class NavigationFreshness:
             try:
                 elapsed = _wall_now()
                 now = self._clock(elapsed)
-                if source == "scan" and hasattr(message, "ranges") and not message.ranges:
-                    raise SensorError(source, "active scan contains no ranges")
                 observation = _preflight_observation(
                     "active " + source, message, now, self.max_ages[source]
                 )
+                if source == "scan":
+                    _scan_quality(message)
                 return self._record(source, observation["source_time_sec"], elapsed)
             except RequestError as exc:
                 # A later good callback cannot erase an out-of-window sample
                 # before the next controller-lease check.
-                self.source_error = str(exc)
+                self.source_error = exc
                 return False
 
-    def require_sources(self, read_transform_stamp):
+    def await_progress(self, read_transform_stamp, initial):
+        while not self.rospy.is_shutdown():
+            _require_dispatch_owner()
+            self.require_sources(read_transform_stamp)
+            with self.lock:
+                if all(
+                    self.sources[name][0] > initial[name.replace(" ", "_")]["source_time_sec"]
+                    for name in self.max_ages
+                ):
+                    return
+            time.sleep(0.02)
+        raise RequestError("ROS shut down before navigation dispatch")
+
+    def require_sources(self, read_transform_stamp, after_stop=False):
         self.require_clock()
         try:
             stamp = read_transform_stamp()
@@ -490,7 +560,7 @@ class NavigationFreshness:
             elapsed = _wall_now()
             now = self._clock(elapsed)
             if self.source_error is not None:
-                raise RequestError(self.source_error)
+                raise self.source_error
             transform = _timestamp_observation(
                 "active map transform", stamp, now, MAP_TRANSFORM_MAX_AGE_SEC
             )
@@ -500,15 +570,14 @@ class NavigationFreshness:
                 and transform["source_time_sec"] < previous_transform[0]
             ):
                 raise RequestError("active map transform timestamp moved backwards")
-            self._record("map transform", transform["source_time_sec"], elapsed)
+            # After controller.stop(), TF is sampled again at the verified stopped
+            # odometry timestamp. The lease polling loop no longer runs there.
+            self._record("map transform", transform["source_time_sec"], elapsed, not after_stop)
             for name, max_age in self.max_ages.items():
                 source = self.sources.get(name)
                 if source is None:
                     raise RequestError("active %s is unavailable" % name)
-                if elapsed - source[1] >= max_age:
-                    raise RequestError(
-                        "active %s did not advance within %.1f sec" % (name, max_age)
-                    )
+                self._check_progress(name, elapsed)
                 age = now - source[0]
                 if not 0 <= age <= max_age:
                     raise RequestError(
@@ -1020,8 +1089,7 @@ def _run_ros(request):
         error_code = int(getattr(status, "error_code", -1))
         if error_code != 0:
             raise SensorError("chassis", "LIMO chassis reports non-zero error_code")
-        if not scan.ranges:
-            raise SensorError("scan", "lidar scan contains no ranges")
+        scan_quality = _scan_quality(scan)
 
         listener = tf.TransformListener()
         map_to_odom, map_to_base_before, transform_stamp = _wait_for_preflight_map_transforms(
@@ -1081,6 +1149,9 @@ def _run_ros(request):
 
         odom_subscriber = rospy.Subscriber("/odom", Odometry, capture_odometry, queue_size=1)
         scan_subscriber = rospy.Subscriber("/scan", LaserScan, capture_scan, queue_size=1)
+        freshness.await_progress(
+            lambda: listener.getLatestCommonTime("map", "base_link"), source_observations
+        )
         dispatch_times = {}
 
         def require_current_preflight():
@@ -1156,7 +1227,9 @@ def _run_ros(request):
             stopped_odometry["source_time_sec"],
             min(verification_deadline, _wall_now() + ODOMETRY_MAX_AGE_SEC),
         )
-        freshness.require_sources(lambda: listener.getLatestCommonTime("map", "base_link"))
+        freshness.require_sources(
+            lambda: listener.getLatestCommonTime("map", "base_link"), after_stop=True
+        )
         observed, observed_source, auxiliary_amcl = _final_pose_evidence(
             map_to_base_after, amcl_after
         )
@@ -1196,6 +1269,7 @@ def _run_ros(request):
                 "amcl_pose_observed_before_dispatch": amcl_observed_before_dispatch,
                 "odom_frame_id": odom_before.header.frame_id,
                 "lidar_range_count": len(scan.ranges),
+                "lidar_quality": scan_quality,
                 "chassis_error_code": error_code,
                 "map_to_odom": {
                     "translation": list(map_to_odom[0]),

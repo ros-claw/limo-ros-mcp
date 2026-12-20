@@ -1359,7 +1359,163 @@ def test_active_navigation_invalidates_the_clock_epoch(monkeypatch, ros_after, l
         freshness.require_clock()
 
 
-@pytest.mark.parametrize(("stale_source", "expiry"), [("odometry", 3.0), ("scan", 4.0)])
+def _laser(sec, **changes):
+    fields = {
+        "header": SimpleNamespace(stamp=SimpleNamespace(to_sec=lambda: sec), frame_id="laser_link"),
+        "angle_min": -1.0,
+        "angle_max": 1.0,
+        "angle_increment": 0.5,
+        "range_min": 0.05,
+        "range_max": 10.0,
+        "ranges": [0.0, 1.0, float("inf"), 1.0, 0.0],
+    }
+    return SimpleNamespace(**{**fields, **changes})
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"ranges": []},
+        {"ranges": [float("nan")] * 5},
+        {"ranges": [0.0] * 5},
+        {"ranges": [0.0, 0.0, 1.0, 0.0, 0.0]},
+        {"ranges": [1.0, 0.0, 0.0, 0.0, 1.0]},
+        {"ranges": [1.0, 1.0, -float("inf"), 1.0, 1.0]},
+        {"ranges": [1.0, 1.0, 0.2, 1.0, 1.0]},
+        {"ranges": [1.0, 1.0, 0.02, 1.0, 1.0]},
+        {"ranges": [1.0] * 8200},
+        {"ranges": [1.0, False, 1.0, 1.0, 1.0]},
+        {"angle_increment": 0.0},
+        {"angle_max": float("nan")},
+        {"angle_min": -2.0},
+        {"range_min": -0.001},
+        {"range_max": 0.02},
+        {"header": SimpleNamespace(stamp=SimpleNamespace(to_sec=lambda: 19.9), frame_id="odom")},
+    ],
+)
+def test_laser_quality_blocks_preflight_and_invalidates_active_sample(monkeypatch, changes):
+    monkeypatch.setattr(NAVIGATION, "_wall_now", lambda: 100.0)
+    rospy = SimpleNamespace(Time=SimpleNamespace(now=lambda: SimpleNamespace(to_sec=lambda: 20.0)))
+    freshness = NAVIGATION.NavigationFreshness(rospy)
+    bad = _laser(19.9, **changes)
+    assert not freshness.observe("scan", bad)
+    assert not freshness.observe("scan", _laser(19.99))
+    with pytest.raises(NAVIGATION.RequestError, match="scan"):
+        freshness.require_sources(lambda: _laser(19.99).header.stamp)
+    with pytest.raises(NAVIGATION.SensorError) as error:
+        NAVIGATION._scan_quality(bad)
+    assert error.value.sensor == "scan"
+    assert error.value.code == "CAPABILITY_READINESS_UNAVAILABLE"
+
+
+def test_navigation_preserves_scan_latency_while_detecting_silence(monkeypatch):
+    clock = [20.0]
+    monkeypatch.setattr(NAVIGATION, "_wall_now", lambda: clock[0] + 50)
+    rospy = SimpleNamespace(
+        Time=SimpleNamespace(now=lambda: SimpleNamespace(to_sec=lambda: clock[0]))
+    )
+    freshness = NAVIGATION.NavigationFreshness(rospy)
+    for i in range(24):
+        clock[0] = 20.0 + i / 8
+        assert freshness.observe("scan", _laser(clock[0] - 2.2))
+        assert freshness.observe("odometry", _laser(clock[0] - 0.1))
+        freshness.require_sources(lambda: _laser(clock[0] - 0.2).header.stamp)
+    for _ in range(3):
+        clock[0] += 0.125
+        assert freshness.observe("odometry", _laser(clock[0] - 0.1))
+        freshness.require_sources(lambda: _laser(clock[0] - 0.2).header.stamp)
+    clock[0] += 0.125
+    assert freshness.observe("odometry", _laser(clock[0] - 0.1))
+    with pytest.raises(NAVIGATION.RequestError, match="active scan did not advance"):
+        freshness.require_sources(lambda: _laser(clock[0] - 0.2).header.stamp)
+
+
+@pytest.mark.parametrize("stale", ["scan", "odometry", "map transform"])
+def test_late_resume_cannot_hide_source_stall_between_renewals(monkeypatch, stale):
+    clock = [20.0]
+    monkeypatch.setattr(NAVIGATION, "_wall_now", lambda: clock[0])
+    rospy = SimpleNamespace(
+        Time=SimpleNamespace(now=lambda: SimpleNamespace(to_sec=lambda: clock[0]))
+    )
+    freshness = NAVIGATION.NavigationFreshness(rospy)
+    for now in (20.0, 20.22, 20.46, 20.53):
+        clock[0] = now
+
+        def sample(name, now=now):
+            return _laser(19.9 if name == stale and now < 20.5 else now - 0.05)
+
+        for name in ("odometry", "scan"):
+            freshness.observe(name, sample(name))
+        if now < 20.5:
+            freshness.require_sources(lambda: sample("map transform").header.stamp)
+    with pytest.raises(NAVIGATION.RequestError, match=f"active {stale} did not advance"):
+        freshness.require_sources(lambda: sample("map transform").header.stamp)
+
+
+def test_stopped_verifier_does_not_treat_its_own_wait_as_missing_tf(monkeypatch):
+    clock = [20.0]
+    monkeypatch.setattr(NAVIGATION, "_wall_now", lambda: clock[0])
+    rospy = SimpleNamespace(
+        Time=SimpleNamespace(now=lambda: SimpleNamespace(to_sec=lambda: clock[0]))
+    )
+    freshness = NAVIGATION.NavigationFreshness(rospy)
+    first = _laser(19.9)
+    freshness.seed(
+        NAVIGATION._navigation_source_observations(first, first, first.header.stamp, 20.0)
+    )
+    for i in range(1, 7):
+        clock[0] = 20.0 + i / 8
+        for name in ("scan", "odometry"):
+            assert freshness.observe(name, _laser(clock[0] - 0.1))
+    freshness.require_sources(lambda: _laser(20.7).header.stamp, after_stop=True)
+    with pytest.raises(NAVIGATION.RequestError, match="moved backwards"):
+        freshness.require_sources(lambda: first.header.stamp, after_stop=True)
+
+
+@pytest.mark.parametrize("silent", ["scan", "odometry", "map transform", None])
+def test_first_sample_alone_cannot_launch_navigation(monkeypatch, silent):
+    clock = [20.0]
+    monkeypatch.setattr(NAVIGATION, "_wall_now", lambda: clock[0])
+    monkeypatch.setattr(NAVIGATION, "_require_dispatch_owner", lambda: None)
+    rospy = SimpleNamespace(
+        Time=SimpleNamespace(now=lambda: SimpleNamespace(to_sec=lambda: clock[0])),
+        is_shutdown=lambda: False,
+    )
+    freshness = NAVIGATION.NavigationFreshness(rospy)
+    first = _laser(19.9)
+    observations = NAVIGATION._navigation_source_observations(
+        first, first, first.header.stamp, 20.0
+    )
+    freshness.seed(observations)
+
+    def advance(dt):
+        clock[0] += dt
+        for name in ("scan", "odometry"):
+            if name != silent and clock[0] >= 20.125:
+                freshness.observe(name, _laser(clock[0] - 0.05))
+
+    def latest():
+        return (
+            first.header.stamp
+            if silent == "map transform"
+            else _laser(clock[0] - 0.05).header.stamp
+        )
+
+    monkeypatch.setattr(NAVIGATION.time, "sleep", advance)
+    if silent:
+        with pytest.raises(NAVIGATION.SensorError) as exc:
+            freshness.await_progress(latest, observations)
+        assert exc.value.sensor == silent.replace(" ", "_")
+        assert exc.value.code == "PREFLIGHT_EVIDENCE_STALE"
+        assert 20.5 <= clock[0] < 20.6
+    else:
+        freshness.await_progress(latest, observations)
+        assert 20.125 <= clock[0] < 20.25
+
+
+@pytest.mark.parametrize(
+    ("stale_source", "expiry"), [("odometry", 0.5), ("scan", 0.5), ("map transform", 0.5)]
+)
 def test_replayed_sources_do_not_extend_active_navigation(monkeypatch, stale_source, expiry):
     clock = {"ros": 20.0, "local": 100.0}
     monkeypatch.setattr(NAVIGATION, "_wall_now", lambda: clock["local"])
@@ -1373,7 +1529,10 @@ def test_replayed_sources_do_not_extend_active_navigation(monkeypatch, stale_sou
         return SimpleNamespace(to_sec=lambda: value)
 
     def sample(value):
-        return SimpleNamespace(header=SimpleNamespace(stamp=stamp(value)))
+        return _laser(value)
+
+    def latest():
+        return stamp(19.9 if stale_source == "map transform" else clock["ros"] - 0.01)
 
     initial = sample(19.9)
     freshness = NAVIGATION.NavigationFreshness(rospy)
@@ -1389,10 +1548,10 @@ def test_replayed_sources_do_not_extend_active_navigation(monkeypatch, stale_sou
             accepted = freshness.observe(source, message)
             assert accepted == (source != stale_source)
         if clock["local"] < 100.0 + expiry:
-            freshness.require_sources(lambda: stamp(clock["ros"] - 0.01))
+            freshness.require_sources(latest)
 
     with pytest.raises(NAVIGATION.RequestError, match=f"active {stale_source} did not advance"):
-        freshness.require_sources(lambda: stamp(clock["ros"] - 0.01))
+        freshness.require_sources(latest)
 
 
 @pytest.mark.parametrize("source", ["odometry", "scan"])
