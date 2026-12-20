@@ -939,6 +939,23 @@ def test_navigation_preserves_exact_goal_if_actionlib_raises_after_publish(dispa
     }
 
 
+@pytest.mark.parametrize("sensor", ["scan", "odometry", "map transform"])
+def test_no_admission_can_distinguish_sensor_freshness(monkeypatch, sensor):
+    def stale(request):
+        NAVIGATION._timestamp_observation(sensor, SimpleNamespace(to_sec=lambda: 4.0), 10.0, 3.0)
+
+    request = _navigation_request()
+    monkeypatch.setattr(NAVIGATION, "_run_ros", stale)
+    monkeypatch.setattr(sys, "stdin", StringIO(json.dumps(request)))
+    monkeypatch.setattr(sys, "argv", ["worker"])
+    reply = NAVIGATION.main()
+    assert reply["action_id"] == request["action_id"]
+    assert reply["ok"] is False and reply["accepted"] is False
+    assert reply["dispatch_phase"] == "PRE_DISPATCH"
+    assert reply["sensor"] == sensor.replace(" ", "_")
+    assert reply["error_code"] == "PREFLIGHT_EVIDENCE_STALE"
+
+
 def test_navigation_preflight_rejects_stale_sensor_stamp() -> None:
     message = SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace(to_sec=lambda: 8.0)))
     with pytest.raises(NAVIGATION.RequestError, match="odometry.*stale"):
@@ -1329,6 +1346,29 @@ def test_replayed_sources_do_not_extend_active_navigation(monkeypatch, stale_sou
 
     with pytest.raises(NAVIGATION.RequestError, match=f"active {stale_source} did not advance"):
         freshness.require_sources(lambda: stamp(clock["ros"] - 0.01))
+
+
+@pytest.mark.parametrize("source", ["odometry", "scan"])
+@pytest.mark.parametrize("invalid", [None, 0, float("nan"), 10.0])
+def test_active_stale_sensor_cannot_be_hidden_by_last_good_frame(monkeypatch, source, invalid):
+    monkeypatch.setattr(NAVIGATION, "_wall_now", lambda: 100.0)
+    rospy = SimpleNamespace(
+        Time=SimpleNamespace(now=lambda: SimpleNamespace(to_sec=lambda: 20.0)),
+    )
+
+    def stamp(t):
+        return SimpleNamespace(to_sec=lambda: t)
+
+    def message(t):
+        return SimpleNamespace(header=SimpleNamespace(stamp=stamp(t)))
+
+    freshness = NAVIGATION.NavigationFreshness(rospy)
+    initial = message(19.9)
+    freshness.seed(NAVIGATION._navigation_source_observations(initial, initial, stamp(19.9), 20.0))
+    assert not freshness.observe(source, message(invalid) if invalid is not None else object())
+    freshness.observe(source, message(19.99))
+    with pytest.raises(NAVIGATION.RequestError, match="active " + source):
+        freshness.require_sources(lambda: stamp(19.99))
 
 
 def test_future_observation_invalidates_active_navigation(monkeypatch):

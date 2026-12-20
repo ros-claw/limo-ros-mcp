@@ -55,6 +55,15 @@ class RequestError(Exception):
     pass
 
 
+class SensorError(RequestError):
+    """Map only known sensor failures to the daemon's public preflight vocabulary."""
+
+    def __init__(self, name, message, stale=False):
+        RequestError.__init__(self, message)
+        self.sensor = "map_transform" if name.endswith("map transform") else name
+        self.code = "PREFLIGHT_EVIDENCE_STALE" if stale else "CAPABILITY_READINESS_UNAVAILABLE"
+
+
 class NavigationError(RequestError):
     def __init__(self, message, stop_evidence):
         RequestError.__init__(self, message)
@@ -313,20 +322,20 @@ def _preflight_observation(name, message, checked_ros_sec, max_age_sec):
     try:
         stamp = message.header.stamp
     except AttributeError:
-        raise RequestError("%s has no usable ROS source timestamp" % name)
+        raise SensorError(name, "%s has no usable ROS source timestamp" % name)
     return _timestamp_observation(name, stamp, checked_ros_sec, max_age_sec)
 
 
 def _timestamp_observation(name, stamp, checked_ros_sec, max_age_sec):
     try:
         source_ros_sec = _finite(name + " stamp", stamp.to_sec())
-    except (AttributeError, TypeError, ValueError):
-        raise RequestError("%s has no usable ROS source timestamp" % name)
+    except (AttributeError, TypeError, ValueError, RequestError):
+        raise SensorError(name, "%s has no usable ROS source timestamp" % name)
     age_sec = checked_ros_sec - source_ros_sec
     if source_ros_sec <= 0 or age_sec < 0:
-        raise RequestError("%s timestamp is outside the current ROS clock" % name)
+        raise SensorError(name, "%s timestamp is outside the current ROS clock" % name)
     if age_sec > max_age_sec:
-        raise RequestError("%s observation is stale (%.3f sec)" % (name, age_sec))
+        raise SensorError(name, "%s observation is stale (%.3f sec)" % (name, age_sec), stale=True)
     return {
         "clock_domain": "ros",
         "source_time_sec": source_ros_sec,
@@ -422,31 +431,30 @@ class NavigationFreshness:
                 for name in self.max_ages
             }
 
-    def _record(self, source, stamp, now, elapsed):
-        try:
-            stamp = _finite("active " + source + " stamp", stamp.to_sec())
-        except (RequestError, AttributeError):
-            return False
-        if stamp > now:
-            self.source_error = "active %s timestamp is outside the current ROS clock" % source
-            return False
+    def _record(self, source, stamp, elapsed):
         previous = self.sources.get(source)
-        if (
-            stamp <= 0
-            or now - stamp > self.max_ages[source]
-            or (previous is not None and stamp <= previous[0])
-        ):
+        if previous is not None and stamp <= previous[0]:
             return False
         self.sources[source] = (stamp, elapsed)
         return True
 
     def observe(self, source, message):
         with self.lock:
+            if self.source_error is not None:
+                return False
             try:
                 elapsed = _wall_now()
                 now = self._clock(elapsed)
-                return self._record(source, message.header.stamp, now, elapsed)
-            except (RequestError, AttributeError):
+                if source == "scan" and hasattr(message, "ranges") and not message.ranges:
+                    raise SensorError(source, "active scan contains no ranges")
+                observation = _preflight_observation(
+                    "active " + source, message, now, self.max_ages[source]
+                )
+                return self._record(source, observation["source_time_sec"], elapsed)
+            except RequestError as exc:
+                # A later good callback cannot erase an out-of-window sample
+                # before the next controller-lease check.
+                self.source_error = str(exc)
                 return False
 
     def require_sources(self, read_transform_stamp):
@@ -469,7 +477,7 @@ class NavigationFreshness:
                 and transform["source_time_sec"] < previous_transform[0]
             ):
                 raise RequestError("active map transform timestamp moved backwards")
-            self._record("map transform", stamp, now, elapsed)
+            self._record("map transform", transform["source_time_sec"], elapsed)
             for name, max_age in self.max_ages.items():
                 source = self.sources.get(name)
                 if source is None:
@@ -976,19 +984,31 @@ def _run_ros(request):
         preflight_started = time.time()
         freshness = NavigationFreshness(rospy)
         preflight_ros_started = freshness.require_clock()
-        scan = rospy.wait_for_message("/scan", LaserScan, timeout=2.0)
-        odom_before = rospy.wait_for_message("/odom", Odometry, timeout=2.0)
-        status = rospy.wait_for_message("/limo_status", LimoStatus, timeout=2.0)
+
+        def sample(sensor, topic, message_type):
+            try:
+                return rospy.wait_for_message(topic, message_type, timeout=2.0)
+            except rospy.ROSException:
+                raise SensorError(sensor, "%s is unavailable" % sensor)
+
+        scan = sample("scan", "/scan", LaserScan)
+        odom_before = sample("odometry", "/odom", Odometry)
+        status = sample("chassis", "/limo_status", LimoStatus)
         error_code = int(getattr(status, "error_code", -1))
         if error_code != 0:
-            raise RequestError("LIMO chassis reports non-zero error_code")
+            raise SensorError("chassis", "LIMO chassis reports non-zero error_code")
         if not scan.ranges:
-            raise RequestError("lidar scan contains no ranges")
+            raise SensorError("scan", "lidar scan contains no ranges")
 
         listener = tf.TransformListener()
-        listener.waitForTransform("map", "odom", rospy.Time(0), rospy.Duration(2.0))
-        listener.waitForTransform("map", "base_link", rospy.Time(0), rospy.Duration(2.0))
-        map_to_odom, map_to_base_before, transform_stamp = _read_preflight_map_transforms(listener)
+        try:
+            listener.waitForTransform("map", "odom", rospy.Time(0), rospy.Duration(2.0))
+            listener.waitForTransform("map", "base_link", rospy.Time(0), rospy.Duration(2.0))
+            map_to_odom, map_to_base_before, transform_stamp = _read_preflight_map_transforms(
+                listener
+            )
+        except (tf.Exception, rospy.ROSException):
+            raise SensorError("map_transform", "map transform is unavailable")
 
         pose = request["target_pose"]
         map_pose_before = _pose_from_transform(map_to_base_before[0], map_to_base_before[1])
@@ -1039,8 +1059,7 @@ def _run_ros(request):
                 watchdog.observe_odometry(message)
 
         def capture_scan(message):
-            if message.ranges:
-                freshness.observe("scan", message)
+            freshness.observe("scan", message)
 
         odom_subscriber = rospy.Subscriber("/odom", Odometry, capture_odometry, queue_size=1)
         scan_subscriber = rospy.Subscriber("/scan", LaserScan, capture_scan, queue_size=1)
@@ -1263,7 +1282,7 @@ def main():
             "stop_evidence": exc.stop_evidence,
         }
     except (RequestError, OSError, RuntimeError) as exc:
-        return {
+        result = {
             "protocol": PROTOCOL,
             "ok": False,
             "accepted": False,
@@ -1274,6 +1293,9 @@ def main():
             "error_code": "LIMO_NAVIGATION_WORKER_FAILED",
             "error": str(exc),
         }
+        if isinstance(exc, SensorError):
+            result.update(sensor=exc.sensor, error_code=exc.code)
+        return result
 
 
 if __name__ == "__main__":
