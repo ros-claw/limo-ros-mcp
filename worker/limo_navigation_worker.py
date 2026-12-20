@@ -353,6 +353,29 @@ def _read_preflight_map_transforms(listener):
     return map_to_odom, map_to_base, stamp
 
 
+def _wait_for_preflight_map_transforms(listener, tf, rospy, freshness):
+    """Bound the wait independently of ROS time. Never compose disjoint samples."""
+    deadline = _wall_now() + 2.0
+    while not rospy.is_shutdown() and _wall_now() < deadline:
+        _require_dispatch_owner()
+        freshness.require_clock()
+        try:
+            return _read_preflight_map_transforms(listener)
+        except (tf.Exception, rospy.ROSException):
+            time.sleep(0.02)
+    _require_dispatch_owner()
+    # A late map->odom stream may have no overlap with the worker's new
+    # odom->base_link buffer. Inspect that edge only to explain a refusal.
+    try:
+        stamp = listener.getLatestCommonTime("map", "odom")
+        _timestamp_observation(
+            "preflight map transform", stamp, freshness.require_clock(), MAP_TRANSFORM_MAX_AGE_SEC
+        )
+    except (tf.Exception, rospy.ROSException):
+        pass
+    raise SensorError("map_transform", "map transform is unavailable")
+
+
 def _navigation_source_observations(odometry, scan, transform_stamp, checked_ros_sec):
     return {
         "odometry": _preflight_observation(
@@ -1001,14 +1024,9 @@ def _run_ros(request):
             raise SensorError("scan", "lidar scan contains no ranges")
 
         listener = tf.TransformListener()
-        try:
-            listener.waitForTransform("map", "odom", rospy.Time(0), rospy.Duration(2.0))
-            listener.waitForTransform("map", "base_link", rospy.Time(0), rospy.Duration(2.0))
-            map_to_odom, map_to_base_before, transform_stamp = _read_preflight_map_transforms(
-                listener
-            )
-        except (tf.Exception, rospy.ROSException):
-            raise SensorError("map_transform", "map transform is unavailable")
+        map_to_odom, map_to_base_before, transform_stamp = _wait_for_preflight_map_transforms(
+            listener, tf, rospy, freshness
+        )
 
         pose = request["target_pose"]
         map_pose_before = _pose_from_transform(map_to_base_before[0], map_to_base_before[1])

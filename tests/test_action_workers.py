@@ -1028,6 +1028,53 @@ def test_navigation_preflight_uses_the_transforms_it_timestamps() -> None:
     assert evidence["map_transform"]["age_sec"] == 1.0
 
 
+@pytest.mark.parametrize(
+    "map_stamp,code",
+    [
+        (15.0, "PREFLIGHT_EVIDENCE_STALE"),
+        (None, "CAPABILITY_READINESS_UNAVAILABLE"),
+        (0.0, "CAPABILITY_READINESS_UNAVAILABLE"),
+        (20.1, "CAPABILITY_READINESS_UNAVAILABLE"),
+    ],
+)
+def test_preflight_distinguishes_old_map_edge_from_missing_chain(
+    monkeypatch, map_stamp, code
+) -> None:
+    def get_time(parent, child):
+        if child == "base_link" or map_stamp is None:
+            raise LookupError("no time overlap")
+        return SimpleNamespace(to_sec=lambda: map_stamp)
+
+    times = iter([0.0, 0.1, 2.1, 2.2, 2.3])
+    monkeypatch.setattr(NAVIGATION, "_wall_now", lambda: next(times))
+    listener = SimpleNamespace(getLatestCommonTime=get_time)
+    rospy = SimpleNamespace(ROSException=RuntimeError, is_shutdown=lambda: False)
+    freshness = SimpleNamespace(require_clock=lambda: 20.0)
+    with pytest.raises(NAVIGATION.SensorError) as caught:
+        NAVIGATION._wait_for_preflight_map_transforms(
+            listener, SimpleNamespace(Exception=LookupError), rospy, freshness
+        )
+    assert caught.value.code == code
+    assert caught.value.sensor == "map_transform"
+
+
+def test_preflight_rechecks_owner_during_transform_wait(monkeypatch) -> None:
+    failed = []
+
+    def lookup(*args):
+        failed.append(args)
+        raise LookupError("not connected")
+
+    monkeypatch.setattr(NAVIGATION, "_owner_is_alive", lambda: not failed)
+    listener = SimpleNamespace(getLatestCommonTime=lookup)
+    rospy = SimpleNamespace(ROSException=RuntimeError, is_shutdown=lambda: False)
+    freshness = SimpleNamespace(require_clock=lambda: 20.0)
+    with pytest.raises(NAVIGATION.RequestError, match="lost its daemon owner"):
+        NAVIGATION._wait_for_preflight_map_transforms(
+            listener, SimpleNamespace(Exception=LookupError), rospy, freshness
+        )
+
+
 @pytest.mark.parametrize("tf_time", [13.0, 19.0, 21.0])
 def test_navigation_final_transform_requires_fresh_post_dispatch_timestamp(tf_time: float) -> None:
     calls = []
