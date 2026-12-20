@@ -832,8 +832,8 @@ def _recover_owned_goal(record):
     action_id = record.get("action_id") if isinstance(record, dict) else None
     if not (
         isinstance(goal_id, STRING_TYPES)
-        and 0 < len(goal_id) <= 512
-        and all(32 <= ord(character) < 127 for character in goal_id)
+        and 0 < len(goal_id) <= 200
+        and all(33 <= ord(character) < 127 for character in goal_id)
         and isinstance(action_id, STRING_TYPES)
         and action_id
     ):
@@ -842,6 +842,7 @@ def _recover_owned_goal(record):
     import actionlib
     import rospy
     from actionlib_msgs.msg import GoalID, GoalStatusArray
+    from limo_controller_lease import PLANNER_NODE
     from move_base_msgs.msg import MoveBaseAction
     from nav_msgs.msg import Odometry
 
@@ -850,6 +851,8 @@ def _recover_owned_goal(record):
     observed = {}
 
     def observe_status(message):
+        if (getattr(message, "_connection_header", None) or {}).get("callerid") != PLANNER_NODE:
+            return
         for status in message.status_list:
             if status.goal_id.id == goal_id:
                 observed["state"] = int(status.status)
@@ -868,7 +871,9 @@ def _recover_owned_goal(record):
     deadline = _wall_now() + STOP_VERIFICATION_MAX_SEC
     try:
         while not rospy.is_shutdown() and _wall_now() < deadline:
-            if client.pub_cancel.get_num_connections():
+            # A recorder can connect first. Use the same per-caller transport
+            # check as Melodic actionlib, bounded by elapsed time even if /clock stalls.
+            if client.pub_cancel.impl.has_connection(PLANNER_NODE):
                 client.pub_cancel.publish(GoalID(stamp=rospy.Time(0), id=goal_id))
                 evidence["cancel_requested"] = True
                 break

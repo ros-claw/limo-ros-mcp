@@ -1045,6 +1045,88 @@ def test_navigation_final_transform_reads_exact_time_recorded_in_evidence() -> N
     assert evidence["age_sec"] == 0.25
 
 
+@pytest.mark.parametrize(
+    ("planner", "status_peer", "status_goal", "terminal"),
+    [
+        (True, "/move_base", "owned", 2),
+        (False, "/move_base", "owned", None),
+        (True, "/monitor", "owned", None),
+        (True, "/move_base", "previous", None),
+    ],
+)
+def test_recovery_targets_a_connected_planner_and_checks_its_exact_status(
+    monkeypatch, planner, status_peer, status_goal, terminal
+):
+    clock = [20.0]
+    sent = []
+    callback = []
+
+    def sleep(dt):
+        clock[0] += dt
+        if sent:
+            callback[0](
+                SimpleNamespace(
+                    _connection_header={"callerid": status_peer},
+                    status_list=[
+                        SimpleNamespace(goal_id=SimpleNamespace(id=status_goal), status=2)
+                    ],
+                )
+            )
+
+    monkeypatch.setattr(NAVIGATION, "_wall_now", lambda: clock[0])
+    monkeypatch.setattr(NAVIGATION.time, "sleep", sleep)
+    monkeypatch.setattr(NAVIGATION, "_post_terminal_stopped_odometry", lambda *_: (None, None))
+    monkeypatch.setitem(
+        sys.modules,
+        "rospy",
+        SimpleNamespace(
+            init_node=lambda *args, **kw: None,
+            Subscriber=lambda *args, **kw: (
+                callback.append(args[2]) or SimpleNamespace(unregister=lambda: None)
+            ),
+            is_shutdown=lambda: False,
+            Time=type(
+                "Time",
+                (),
+                {
+                    "__init__": lambda self, value: None,
+                    "now": lambda: SimpleNamespace(to_sec=lambda: clock[0]),
+                },
+            ),
+        ),
+    )
+    # A read-only listener is the first subscriber. Delivery to it alone
+    # cannot cancel the goal on the action server.
+    cancel = SimpleNamespace(
+        get_num_connections=lambda: 1,
+        impl=SimpleNamespace(
+            has_connection=lambda peer: planner and peer == "/move_base" and clock[0] >= 20.3
+        ),
+        publish=lambda msg: sent.append((clock[0], msg.id)),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "actionlib",
+        SimpleNamespace(ActionClient=lambda *_: SimpleNamespace(pub_cancel=cancel)),
+    )
+    for name, types in [
+        ("actionlib_msgs", {"GoalID": SimpleNamespace, "GoalStatusArray": object}),
+        ("move_base_msgs", {"MoveBaseAction": object}),
+        ("nav_msgs", {"Odometry": object}),
+    ]:
+        monkeypatch.setitem(sys.modules, name + ".msg", SimpleNamespace(**types))
+    reply = NAVIGATION._recover_owned_goal({"action_id": "test-action", "ros_goal_id": "owned"})
+    if planner:
+        assert len(sent) == 1 and sent[0][0] >= 20.3 and sent[0][1] == "owned"
+    else:
+        assert not sent
+    assert reply["cancel_requested"] is planner
+    assert reply["ros_goal_terminal_state"] == terminal
+    assert reply["ros_goal_cancel_confirmed"] is (terminal == 2)
+    assert reply["physical_stop_observed"] is False
+    assert clock[0] < 23.0
+
+
 @pytest.mark.parametrize("catch_up", [False, True])
 def test_navigation_final_transform_waits_for_stopped_odometry(monkeypatch, catch_up):
     clock = [70.0]
