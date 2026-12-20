@@ -1022,7 +1022,7 @@ def test_navigation_final_transform_requires_fresh_post_dispatch_timestamp(tf_ti
     rospy = SimpleNamespace(Time=SimpleNamespace(now=lambda: SimpleNamespace(to_sec=lambda: 20.0)))
 
     with pytest.raises(NAVIGATION.RequestError, match="final map transform"):
-        NAVIGATION._final_map_transform(rospy, listener, 19.5)
+        NAVIGATION._final_map_transform(rospy, listener, 19.5, 19.75, NAVIGATION._wall_now() + 0.5)
     assert calls == []
 
 
@@ -1035,12 +1035,47 @@ def test_navigation_final_transform_reads_exact_time_recorded_in_evidence() -> N
     )
     rospy = SimpleNamespace(Time=SimpleNamespace(now=lambda: SimpleNamespace(to_sec=lambda: 20.0)))
 
-    pose, evidence = NAVIGATION._final_map_transform(rospy, listener, 19.5)
+    pose, evidence = NAVIGATION._final_map_transform(
+        rospy, listener, 19.5, 19.75, NAVIGATION._wall_now() + 0.5
+    )
 
     assert pose == "pose"
     assert calls == [("map", "base_link", stamp)]
     assert evidence["source_time_sec"] == 19.75
     assert evidence["age_sec"] == 0.25
+
+
+@pytest.mark.parametrize("catch_up", [False, True])
+def test_navigation_final_transform_waits_for_stopped_odometry(monkeypatch, catch_up):
+    clock = [70.0]
+    monkeypatch.setattr(NAVIGATION, "_wall_now", lambda: clock[0])
+    monkeypatch.setattr(
+        NAVIGATION.time, "sleep", lambda delay: clock.__setitem__(0, clock[0] + delay)
+    )
+    monkeypatch.setattr(NAVIGATION, "_owner_is_alive", lambda: True)
+    monkeypatch.setattr(NAVIGATION, "_CANCEL_REQUESTED", False)
+    seen = []
+
+    def latest(*args):
+        value = 19.9 if catch_up and clock[0] > 70.02 else 19.6
+        return SimpleNamespace(to_sec=lambda: value)
+
+    listener = SimpleNamespace(
+        getLatestCommonTime=latest,
+        lookupTransform=lambda *args: seen.append(args[-1].to_sec()) or "pose",
+    )
+    rospy = SimpleNamespace(
+        Time=SimpleNamespace(now=lambda: SimpleNamespace(to_sec=lambda: 20.0)),
+        is_shutdown=lambda: False,
+    )
+    if catch_up:
+        pose, measured = NAVIGATION._final_map_transform(rospy, listener, 19.5, 19.9, 70.3)
+        assert pose == "pose" and measured["source_time_sec"] == 19.9 and seen == [19.9]
+    else:
+        with pytest.raises(NAVIGATION.RequestError, match="stopped odometry"):
+            NAVIGATION._final_map_transform(rospy, listener, 19.5, 19.9, 70.3)
+        assert not seen
+    assert 70.0 < clock[0] <= 70.301
 
 
 def test_navigation_result_is_wall_bounded_when_ros_clock_is_frozen(monkeypatch) -> None:
@@ -1116,6 +1151,8 @@ def test_navigation_stop_evidence_distinguishes_goal_result_from_odometry(
         assert calls == ["cancel_goal"]
     else:
         assert evidence["stopped_odometry"]["source_time_sec"] == 30.2
+        assert evidence["stopped_odometry"]["first_stopped_source_time_sec"] == 30.1
+        assert evidence["stopped_odometry"]["terminal_ros_time_sec"] == 30.0
         assert calls.count("odom") == 4
 
 

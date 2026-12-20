@@ -485,14 +485,24 @@ class NavigationFreshness:
                     )
 
 
-def _final_map_transform(rospy, listener, dispatched_ros_sec):
-    stamp = listener.getLatestCommonTime("map", "base_link")
-    observed = _timestamp_observation(
-        "final map transform", stamp, rospy.Time.now().to_sec(), MAP_TRANSFORM_MAX_AGE_SEC
-    )
-    if observed["source_time_sec"] <= dispatched_ros_sec:
-        raise RequestError("final map transform predates navigation dispatch")
-    return listener.lookupTransform("map", "base_link", stamp), observed
+def _final_map_transform(rospy, listener, dispatched_ros_sec, stopped_ros_sec, deadline):
+    """A transform from mid-trajectory can be young enough to pass an age check."""
+    while _wall_now() < deadline:
+        if _CANCEL_REQUESTED or not _owner_is_alive():
+            raise RequestError("navigation interrupted during final pose verification")
+        stamp = listener.getLatestCommonTime("map", "base_link")
+        observed = _timestamp_observation(
+            "final map transform", stamp, rospy.Time.now().to_sec(), MAP_TRANSFORM_MAX_AGE_SEC
+        )
+        if observed["source_time_sec"] <= dispatched_ros_sec:
+            raise RequestError("final map transform predates navigation dispatch")
+        if observed["source_time_sec"] >= stopped_ros_sec:
+            return listener.lookupTransform("map", "base_link", stamp), observed
+        remaining = deadline - _wall_now()
+        if remaining <= 0 or rospy.is_shutdown():
+            break
+        time.sleep(min(0.02, remaining))
+    raise RequestError("final map transform did not catch up to stopped odometry")
 
 
 def _require_dispatch_owner():
@@ -737,7 +747,7 @@ def _post_terminal_stopped_odometry(
     rospy, odometry_type, deadline, terminal_ros_sec, freshness=None
 ):
     last_source_sec = terminal_ros_sec
-    previous_stopped = False
+    first_stopped = None
     while not rospy.is_shutdown():
         remaining = deadline - _wall_now()
         if remaining <= 0:
@@ -767,11 +777,13 @@ def _post_terminal_stopped_odometry(
         linear = math.hypot(message.twist.twist.linear.x, message.twist.twist.linear.y)
         angular = abs(message.twist.twist.angular.z)
         stopped = linear <= 0.03 and angular <= 0.08
-        if stopped and previous_stopped:
+        if stopped and first_stopped is not None:
             observation["linear_speed_mps"] = linear
             observation["angular_speed_radps"] = angular
+            observation["terminal_ros_time_sec"] = terminal_ros_sec
+            observation["first_stopped_source_time_sec"] = first_stopped
             return message, observation
-        previous_stopped = stopped
+        first_stopped = source_sec if stopped else None
     return None, None
 
 
@@ -1078,11 +1090,12 @@ def _run_ros(request):
         if terminal_state != 3:
             raise RequestError("move_base finished without SUCCEEDED: %s" % terminal_text)
 
+        verification_deadline = _wall_now() + request["verification_timeout_sec"]
         odom_after, stopped_odometry = _post_terminal_stopped_odometry(
             rospy,
             Odometry,
-            _wall_now() + request["verification_timeout_sec"],
-            rospy.Time.now().to_sec(),
+            verification_deadline,
+            freshness.require_clock(),
             freshness=freshness,
         )
         if stopped_odometry is None:
@@ -1092,12 +1105,16 @@ def _run_ros(request):
             amcl_state,
             dispatched_wall,
             dispatched_ros_sec,
-            min(0.5, request["verification_timeout_sec"]),
+            min(0.5, verification_deadline - _wall_now()),
         )
         map_to_base_after, final_transform_evidence = _final_map_transform(
-            rospy, listener, dispatched_ros_sec
+            rospy,
+            listener,
+            dispatched_ros_sec,
+            stopped_odometry["source_time_sec"],
+            min(verification_deadline, _wall_now() + ODOMETRY_MAX_AGE_SEC),
         )
-        freshness.require_clock()
+        freshness.require_sources(lambda: listener.getLatestCommonTime("map", "base_link"))
         observed, observed_source, auxiliary_amcl = _final_pose_evidence(
             map_to_base_after, amcl_after
         )
