@@ -161,6 +161,36 @@ def run_case(planner, legacy, gate, previous_boot, fault):
         worker_pid = int(daemon[0].stdout.readline())
         until(lambda: any(any(frame) for frame in publish_and_read()), 3, "no synthetic motion")
 
+        if fault == "driver_pause_after_zero":
+            # Pause only the fake driver's ROS process. Let the supervisor and
+            # planner continue so a fresh lease is waiting when it resumes.
+            command.linear.x = 0.0
+            until(lambda: (0, 0, 0, 0) in publish_and_read(), 0.4, "planner zero missing")
+            driver_pid = int(boot.rsplit("_", 1)[1])
+            with open(os.path.join("/proc", str(driver_pid), "comm")) as process:
+                assert process.read().strip() == "limo_base_node"
+            os.kill(driver_pid, signal.SIGSTOP)
+            try:
+                time.sleep(0.32)
+                assert all(not any(frame) for frame in chassis.get_commands())
+                command.linear.x = 0.05
+                assert all(not any(frame) for frame in publish_and_read())
+            finally:
+                os.kill(driver_pid, signal.SIGCONT)
+
+            def zero_only():
+                frames = publish_and_read()
+                assert all(not any(frame) for frame in frames), "motion before resume zero"
+                return bool(frames)
+
+            until(zero_only, 0.4, "resume zero missing")
+            for _ in range(30):
+                assert all(not any(frame) for frame in publish_and_read()), "motion resumed"
+                time.sleep(0.01)
+            assert gate.available_epoch() is None
+            print(json.dumps({"signal": fault, "latched": True, "physical_stop_observed": False}))
+            return boot
+
         target = worker_pid if fault == "worker_sigkill" else daemon[0].pid
         os.kill(target, signal.SIGSTOP if fault == "daemon_sigstop" else signal.SIGKILL)
         killed = monotonic_now()
@@ -219,7 +249,12 @@ def main():
         gate = GateStatus()
         status = rospy.Subscriber(GATE_STATUS, String, gate.observe, queue_size=1)
         boot = None
-        for fault in ("daemon_sigkill", "worker_sigkill", "daemon_sigstop"):
+        for fault in (
+            "daemon_sigkill",
+            "worker_sigkill",
+            "daemon_sigstop",
+            "driver_pause_after_zero",
+        ):
             boot = run_case(planner, legacy, gate, boot, fault)
         status.unregister()
     finally:

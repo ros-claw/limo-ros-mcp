@@ -25,9 +25,11 @@ class LimoNavigationGate {
     if (lost_) return Decision::lost;
     std::string goal;
     bool stop = false;
-    const bool current = read_lease(goal, stop);
+    double issued = 0.0;
+    const bool current = read_lease(goal, stop, issued);
     if (owner_.empty()) {
-      if (!current || stop || goal == retired_) return Decision::wait;
+      if (!current || stop || goal == retired_ || issued <= last_issued_) return Decision::wait;
+      last_issued_ = issued;
       owner_ = goal;
       return Decision::prime;
     }
@@ -35,6 +37,7 @@ class LimoNavigationGate {
       lost_ = true;
       return Decision::lost;
     }
+    last_issued_ = issued;
     if (stop) {
       retired_.swap(owner_);
       owner_.clear();
@@ -44,7 +47,7 @@ class LimoNavigationGate {
   }
 
  private:
-  bool read_lease(std::string& goal, bool& stop) const {
+  bool read_lease(std::string& goal, bool& stop, double& issued) const {
     struct stat metadata;
     const int directory = open(directory_.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (directory < 0) return false;
@@ -69,11 +72,14 @@ class LimoNavigationGate {
 
     std::istringstream frame(std::string(buffer, size));
     std::string version, driver, phase, trailing;
-    double issued;
+    // Never bridge a gap in controller observations. Even a fresh replacement
+    // snapshot cannot revive a previously observed lease after its deadline.
+    if (!owner_.empty() && now - last_issued_ >= kLeaseSeconds) return false;
     if (!(frame >> version >> driver >> goal >> phase >> issued) || frame >> trailing ||
         version != "v1" || driver != boot_id_ || goal.size() > 200 ||
         (phase != "run" && phase != "stop") ||
-        !std::isfinite(issued) || !std::isfinite(now) || issued > now || now - issued >= 0.25) {
+        !std::isfinite(issued) || !std::isfinite(now) || issued > now ||
+        issued < last_issued_ || now - issued >= kLeaseSeconds) {
       return false;
     }
     stop = phase == "stop";
@@ -86,6 +92,8 @@ class LimoNavigationGate {
   const std::string boot_id_;
   std::string owner_;
   std::string retired_;
+  static constexpr double kLeaseSeconds = 0.25;
+  double last_issued_ = 0.0;
   bool lost_ = false;
 };
 

@@ -26,7 +26,11 @@ cannot be verified.
 The 250 ms lease age is measured from the daemon's latest successful
 action safety check in Linux `CLOCK_MONOTONIC`. With a responsive driver, the next watchdog
 poll is nominally within 50 ms. The existing 300 ms command-stream watchdog
-and 1.5 s mode-status freshness check remain enabled. ROS 1 connections and
+and 1.5 s mode-status freshness check remain enabled. While a goal owns the
+gate, a regressing supervision timestamp or a gap past the last observed
+lease deadline latches the driver, even if a newer file is present at the
+next poll. This also applies after a zero command. A delayed stop record
+cannot convert lost ownership into a clean release. ROS 1 connections and
 action clients still require the existing trusted graph. The caller name is
 connection metadata and Twists do not carry a goal ID. Keep other goal
 sources and remapped motion publishers out of the protected graph.

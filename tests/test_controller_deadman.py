@@ -258,3 +258,28 @@ def test_worker_withdraws_lease_if_exact_action_is_no_longer_active(tmp_path, mo
     finally:
         os.close(write_fd)
         os.close(read_fd)
+
+
+@pytest.mark.parametrize("phase", ["run", "stop"])
+def test_renewal_cannot_bridge_unobserved_expiry(controller, phase) -> None:
+    lease, send = controller
+    _lease(lease)
+    assert send()[0] == "zero"
+    assert send()[0] == "motion"
+    # The driver was descheduled while the supervisor stopped and resumed.
+    # A fresh file alone cannot prove uninterrupted ownership.
+    time.sleep(0.28)
+    _lease(lease, phase=phase)
+    assert send()[0] == "latched"
+    _lease(lease, token="new-action")
+    assert send()[0] == "latched"
+
+
+def test_controller_latches_on_regressing_supervision(controller) -> None:
+    lease, send = controller
+    now = time.monotonic()
+    _lease(lease, issued=now)
+    assert send()[0] == "zero"
+    assert send()[0] == "motion"
+    _lease(lease, issued=now - 0.01)
+    assert send()[0] == "latched"
